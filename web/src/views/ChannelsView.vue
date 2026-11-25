@@ -1,378 +1,260 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
-import { AlertTriangle, Loader2, Save, Undo2, Webhook } from 'lucide-vue-next'
-import { api, ApiError, type ChannelConfig, type ChannelStatus, type SchemaValue } from '@/lib/api'
+import { AlertTriangle, Cable, Loader2, Plus, Save, Undo2 } from 'lucide-vue-next'
+import { api, ApiError, type ChannelConfig, type SchemaValue } from '@/lib/api'
 import { useConfirm } from '@/lib/confirm'
+import AddChannelDialog from '@/components/AddChannelDialog.vue'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import SchemaField from '@/components/SchemaField.vue'
 import ToggleSwitch from '@/components/ToggleSwitch.vue'
-import discordSvg from '@/assets/icons/channel-discord.svg?raw'
-import larkSvg from '@/assets/icons/channel-lark.svg?raw'
-import slackSvg from '@/assets/icons/channel-slack.svg?raw'
-import telegramSvg from '@/assets/icons/channel-telegram.svg?raw'
 
 const channels = ref<ChannelConfig[]>([])
-const original = ref<ChannelConfig[]>([])
-const activeId = ref<string | null>(null)
+const draft = ref<ChannelConfig>()
+const addDialog = ref<InstanceType<typeof AddChannelDialog>>()
+const editForm = ref<HTMLFormElement>()
+const detailHeading = ref<HTMLHeadingElement>()
 const loading = ref(true)
-const loadError = ref<string | null>(null)
-const saveError = ref<string | null>(null)
 const saving = ref(false)
-const saved = ref(false)
-
+const loadError = ref('')
+const saveError = ref('')
+const fieldErrors = ref<Record<string, string>>({})
+const editorVersion = ref(0)
 const { confirmState, askConfirm, answerConfirm } = useConfirm()
 
-const statusMeta: Record<ChannelStatus, { label: string; pill: string }> = {
-  running: { label: '运行中', pill: 'bg-emerald-50 text-emerald-700' },
-  stopped: { label: '已停止', pill: 'bg-slate-100 text-slate-500' },
-  error: { label: '配置有误', pill: 'bg-red-50 text-red-600' },
-  idle: { label: '未配置', pill: 'bg-slate-100 text-slate-500' },
-}
-
-/** lucide 未收录的品牌图标：Akar Icons 的 *-fill 与 IconPark Outline 的 new-lark。 */
-const channelIcons: Record<string, string> = {
-  telegram: telegramSvg,
-  discord: discordSvg,
-  slack: slackSvg,
-  lark: larkSvg,
-}
-
-/** ?raw 内联到 DOM，SVG 里的 currentColor 才能继承导航项的纯色；空串表示没有图标。 */
-function iconSvg(id: string): string {
-  return channelIcons[id] ?? ''
-}
-
-const active = computed(
-  () => channels.value.find((channel) => channel.id === activeId.value) ?? channels.value[0],
-)
-
-function clone<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T
-}
-
-/** 收集一个频道要提交的值；只读项不提交，密钥回传的是掩码时由服务端识别。 */
-function valuesOf(channel: ChannelConfig): Record<string, unknown> {
-  const values: Record<string, unknown> = { enabled: channel.enabled }
-  for (const group of channel.groups) {
-    for (const field of group.fields) {
-      if (field.type === 'readonly') continue
-      values[field.key] = field.value
+const active = computed(() => channels.value.find((channel) => channel.id === draft.value?.id))
+const changes = computed<Record<string, SchemaValue>>(() => {
+  if (!active.value || !draft.value) return {}
+  const patch: Record<string, SchemaValue> = {}
+  if (active.value.enabled !== draft.value.enabled) patch.enabled = draft.value.enabled
+  const previous = new Map(active.value.groups.flatMap(({ fields }) => fields.map((field) => [field.key, field.value] as const)))
+  for (const { fields } of draft.value.groups) {
+    for (const field of fields) {
+      if (field.disabled || field.type === 'readonly') continue
+      if (JSON.stringify(previous.get(field.key)) !== JSON.stringify(field.value)) patch[field.key] = field.value
     }
   }
-  return values
+  return patch
+})
+const dirty = computed(() => Object.keys(changes.value).length > 0)
+const busy = computed(() => loading.value || saving.value)
+
+function statusOf(channel: ChannelConfig) {
+  if (channel.status === 'running') return { label: '已连接', color: 'bg-emerald-500' }
+  if (!channel.enabled && !channel.restartRequired) return { label: '未启用', color: 'bg-slate-300' }
+  if (channel.status === 'error') return { label: '连接失败', color: 'bg-red-500' }
+  return { label: '未连接', color: 'bg-slate-400' }
 }
 
-function collectAll(list: ChannelConfig[]): Record<string, Record<string, unknown>> {
-  const result: Record<string, Record<string, unknown>> = {}
-  for (const channel of list) result[channel.id] = valuesOf(channel)
-  return result
+function select(channel?: ChannelConfig) {
+  draft.value = channel ? (JSON.parse(JSON.stringify(channel)) as ChannelConfig) : undefined
+  fieldErrors.value = {}
+  saveError.value = ''
+  editorVersion.value++
 }
 
-const baseline = computed(() => collectAll(original.value))
-const dirty = computed(
-  () => JSON.stringify(collectAll(channels.value)) !== JSON.stringify(baseline.value),
-)
-
-function channelDirty(channel: ChannelConfig): boolean {
-  return JSON.stringify(valuesOf(channel)) !== JSON.stringify(baseline.value[channel.id])
+async function canLeaveDraft() {
+  if (!dirty.value) return true
+  return askConfirm({ title: '放弃未保存的更改？', confirmText: '放弃', danger: true })
 }
 
-function messageOf(error: unknown): string {
-  if (error instanceof ApiError) return error.message
-  return error instanceof Error ? error.message : '操作失败，请稍后再试'
+async function switchChannel(channel: ChannelConfig) {
+  if (busy.value || channel.id === draft.value?.id || !(await canLeaveDraft())) return
+  select(channel)
+}
+
+async function addChannel() {
+  if (busy.value || !(await canLeaveDraft())) return
+  select(active.value)
+  await nextTick()
+  addDialog.value?.open()
+}
+
+async function onCreated(channel: ChannelConfig) {
+  channels.value = [...channels.value, channel].sort((a, b) => a.name.localeCompare(b.name))
+  select(channel)
+  await nextTick()
+  detailHeading.value?.focus()
+}
+
+function errorMessage(error: unknown) {
+  return error instanceof ApiError ? error.message : '操作未完成，请重试'
 }
 
 async function load() {
   loading.value = true
-  loadError.value = null
+  loadError.value = ''
   try {
-    const data = await api.channels()
-    channels.value = clone(data.channels)
-    original.value = clone(data.channels)
-    if (!activeId.value || !data.channels.some((item) => item.id === activeId.value)) {
-      activeId.value = data.channels[0]?.id ?? null
-    }
+    const { channels: entries } = await api.channels()
+    channels.value = entries
+    select(entries.find((channel) => channel.id === draft.value?.id) ?? entries[0])
   } catch (error) {
-    loadError.value = messageOf(error)
+    loadError.value = errorMessage(error)
   } finally {
     loading.value = false
   }
 }
 
 async function save() {
-  if (!dirty.value || saving.value) return
+  const current = draft.value
+  if (!current || !dirty.value || busy.value) return
   saving.value = true
-  saveError.value = null
+  fieldErrors.value = {}
+  saveError.value = ''
   try {
-    const data = await api.saveChannels(collectAll(channels.value))
-    channels.value = clone(data.channels)
-    original.value = clone(data.channels)
-    saved.value = true
-    window.setTimeout(() => {
-      saved.value = false
-    }, 1800)
+    const { channel } = await api.saveChannel(current.id, changes.value)
+    channels.value = channels.value.map((entry) => (entry.id === channel.id ? channel : entry))
+    select(channel)
   } catch (error) {
-    saveError.value = messageOf(error)
+    if (error instanceof ApiError) fieldErrors.value = error.fields
+    const keys = new Set(['enabled', ...current.groups.flatMap(({ fields }) => fields.map(({ key }) => key))])
+    if (!Object.keys(fieldErrors.value).some((key) => keys.has(key))) saveError.value = errorMessage(error)
   } finally {
     saving.value = false
   }
+  await nextTick()
+  editForm.value?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus()
 }
 
-function undo() {
-  channels.value = clone(original.value)
-  saveError.value = null
+function updateField(key: string, value: SchemaValue) {
+  const field = draft.value?.groups.flatMap((group) => group.fields).find((item) => item.key === key)
+  if (field) field.value = value
+  delete fieldErrors.value[key]
 }
 
-function updateField(channel: ChannelConfig, key: string, value: SchemaValue) {
-  for (const group of channel.groups) {
-    const field = group.fields.find((item) => item.key === key)
-    if (field) {
-      field.value = value
-      return
-    }
-  }
-}
-
-function setEnabled(channel: ChannelConfig, value: boolean) {
-  channel.enabled = value
-}
-
-function handleKeydown(event: KeyboardEvent) {
-  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
-    event.preventDefault()
-    void save()
-  }
+function setEnabled(enabled: boolean) {
+  if (draft.value) draft.value.enabled = enabled
+  delete fieldErrors.value.enabled
 }
 
 function handleBeforeUnload(event: BeforeUnloadEvent) {
-  if (!dirty.value) return
+  if (!dirty.value && !saving.value && !addDialog.value?.hasDraft) return
   event.preventDefault()
   event.returnValue = ''
 }
 
-onBeforeRouteLeave(async () => {
-  if (!dirty.value) return true
-  return askConfirm({
-    title: '放弃未保存的修改？',
-    message: '频道配置还没有保存，离开后会丢失。',
-    confirmText: '放弃',
-    danger: true,
-  })
-})
-
+onBeforeRouteLeave(async () => !saving.value && await canLeaveDraft())
 onMounted(() => {
   window.addEventListener('beforeunload', handleBeforeUnload)
-  window.addEventListener('keydown', handleKeydown)
   void load()
 })
-
-onBeforeUnmount(() => {
-  window.removeEventListener('beforeunload', handleBeforeUnload)
-  window.removeEventListener('keydown', handleKeydown)
-})
+onBeforeUnmount(() => window.removeEventListener('beforeunload', handleBeforeUnload))
 </script>
 
 <template>
-  <div class="flex min-h-0 animate-fade-in flex-col lg:h-full">
-    <header class="flex flex-wrap items-end justify-between gap-x-4 gap-y-3">
-      <div class="flex min-w-0 flex-1 items-baseline gap-3">
-        <h1
-          class="min-w-0 truncate text-[22px] font-semibold leading-tight tracking-tight text-slate-900 sm:text-[26px]"
-        >
-          频道
-        </h1>
-        <span
-          class="shrink-0 text-[12px] text-emerald-600 transition-opacity duration-150"
-          :class="saved ? 'opacity-100' : 'opacity-0'"
-          :aria-hidden="!saved"
-        >
-          已保存
-        </span>
-      </div>
-
-      <div class="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto sm:items-center sm:gap-1.5">
-        <button
-          type="button"
-          class="press flex h-11 items-center justify-center gap-1.5 rounded-lg px-3 text-[12.5px] text-slate-500 hover:bg-panel hover:text-slate-800 disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-slate-500 sm:h-9"
-          :disabled="!dirty || saving"
-          @click="undo"
-        >
-          <Undo2 :size="13" />
-          撤销
-        </button>
-        <button
-          type="button"
-          class="press flex h-11 items-center justify-center gap-1.5 rounded-lg bg-brand-300 px-4 text-[12.5px] font-medium text-brand-800 hover:bg-brand-400 hover:text-white disabled:cursor-default disabled:opacity-40 disabled:hover:bg-brand-300 disabled:hover:text-brand-800 sm:h-9"
-          :disabled="!dirty || saving"
-          @click="save"
-        >
-          <Loader2 v-if="saving" :size="13" class="animate-spin" />
-          <Save v-else :size="13" />
-          保存更改
-        </button>
-      </div>
+  <div class="animate-fade-in">
+    <header class="flex min-h-10 flex-wrap items-center justify-between gap-x-4 gap-y-2">
+      <h1 class="text-[28px] font-semibold text-slate-900">频道</h1>
+      <button
+        v-if="active && draft && !loading && !loadError"
+        type="button"
+        :disabled="busy"
+        class="press channel-add-button inline-flex h-10 shrink-0 items-center gap-1.5 rounded-lg bg-brand-300 px-3.5 text-sm font-medium whitespace-nowrap text-brand-800 hover:bg-brand-200 disabled:opacity-50"
+        @click="addChannel"
+      >
+        <Plus :size="16" aria-hidden="true" />
+        添加频道
+      </button>
     </header>
 
-    <Transition name="notice">
-      <div
-        v-if="saveError"
-        class="mt-4 flex items-start gap-2.5 rounded-xl bg-red-50 px-4 py-3 text-[12.5px] leading-relaxed text-red-700"
-        role="alert"
-      >
-        <AlertTriangle :size="15" class="mt-0.5 shrink-0" />
-        <span class="min-w-0">{{ saveError }}</span>
-      </div>
-    </Transition>
+    <div v-if="loading" class="mt-6 grid gap-5 lg:grid-cols-[15rem_minmax(0,1fr)]" role="status" aria-label="正在加载频道">
+      <div class="h-11 animate-pulse rounded-lg bg-panel"></div>
+      <div class="h-48 animate-pulse rounded-lg bg-panel"></div>
+    </div>
 
-    <div class="mt-6 flex min-h-0 flex-col gap-4 lg:mt-8 lg:flex-1 lg:flex-row lg:gap-10">
-      <aside class="scroll-thin flex w-full shrink-0 flex-col px-1 pt-1 lg:w-50 lg:overflow-y-auto">
-        <div v-if="loading" class="flex gap-1.5 lg:block lg:space-y-2">
-          <div
-            v-for="index in 5"
-            :key="index"
-            class="h-10 w-24 shrink-0 animate-pulse rounded-lg bg-panel lg:h-9 lg:w-full"
-          ></div>
-        </div>
+    <div v-else-if="loadError" role="alert" class="mt-6 flex items-center gap-2 rounded-lg bg-red-50 px-4 py-3 text-sm text-red-700">
+      <AlertTriangle :size="16" class="shrink-0" aria-hidden="true" />
+      <span class="min-w-0 flex-1">{{ loadError }}</span>
+      <button type="button" class="shrink-0 rounded-md px-2 py-1 font-medium hover:bg-red-100" @click="load">重试</button>
+    </div>
 
-        <nav
-          v-else
-          class="scrollbar-none flex gap-1.5 overflow-x-auto lg:block lg:space-y-0.5 lg:overflow-x-visible"
+    <div v-else-if="!draft || !active" class="mt-6 flex flex-col items-center border-y border-slate-100 px-4 py-16 text-center">
+      <Cable :size="26" class="text-slate-400" aria-hidden="true" />
+      <p class="mt-3 text-sm font-medium text-slate-700">还没有频道</p>
+      <button type="button" class="press channel-add-button mt-4 inline-flex h-10 items-center gap-1.5 rounded-lg bg-brand-300 px-3.5 text-sm font-medium text-brand-800 hover:bg-brand-200" @click="addChannel">
+        <Plus :size="16" aria-hidden="true" />
+        添加频道
+      </button>
+    </div>
+
+    <div v-else class="mt-6 grid min-w-0 items-start gap-5 lg:grid-cols-[15rem_minmax(0,1fr)] lg:gap-8">
+      <div class="flex min-w-0 flex-col gap-2 lg:border-r lg:border-hairline lg:pr-4">
+        <nav aria-label="频道列表" class="scroll-thin flex min-w-0 gap-1 overflow-x-auto pb-1 lg:flex-col">
+        <button
+          v-for="channel in channels"
+          :key="channel.id"
+          type="button"
+          :aria-current="channel.id === active.id ? 'true' : undefined"
+          :disabled="saving"
+          class="press inline-flex min-h-11 max-w-64 shrink-0 items-center gap-2 rounded-lg px-3 text-left text-sm disabled:opacity-60 lg:w-full"
+          :class="channel.id === active.id ? 'bg-brand-50 font-medium text-brand-800' : 'text-slate-700 hover:bg-panel'"
+          @click="switchChannel(channel)"
         >
-          <button
-            v-for="channel in channels"
-            :key="channel.id"
-            type="button"
-            class="relative flex w-auto shrink-0 items-center gap-2 whitespace-nowrap rounded-lg px-3 py-2.5 text-left transition-colors duration-150 lg:w-full lg:py-2 lg:whitespace-normal"
-            :class="
-              activeId === channel.id
-                ? 'bg-brand-50 text-brand-800'
-                : 'text-slate-600 hover:bg-panel/70'
-            "
-            @click="activeId = channel.id"
-          >
-            <span
-              v-if="activeId === channel.id"
-              class="absolute left-0 top-1/2 ml-1 hidden h-4 w-0.75 -translate-y-1/2 rounded-full bg-brand-400 lg:block"
-            ></span>
-            <span
-              v-if="channel.id === 'webhook' || iconSvg(channel.id)"
-              class="flex w-4 shrink-0 items-center justify-center"
-            >
-              <Webhook v-if="channel.id === 'webhook'" :size="15" aria-hidden="true" />
-              <span
-                v-else
-                class="inline-flex items-center justify-center"
-                style="font-size: 15px"
-                aria-hidden="true"
-                v-html="iconSvg(channel.id)"
-              ></span>
-            </span>
-            <span
-              class="min-w-0 truncate text-[13px] lg:flex-1"
-              :class="activeId === channel.id ? 'font-medium' : ''"
-            >
-              {{ channel.name }}
-            </span>
-            <span
-              v-if="channelDirty(channel)"
-              class="h-1.5 w-1.5 shrink-0 rounded-full bg-brand-400"
-              title="有未保存的修改"
-            ></span>
-            <span
-              class="shrink-0 rounded-full px-2 py-0.5 text-[10.5px]"
-              :class="statusMeta[channel.status].pill"
-            >
-              {{ statusMeta[channel.status].label }}
-            </span>
-          </button>
+          <Cable :size="15" class="shrink-0 text-slate-500" aria-hidden="true" />
+          <span class="min-w-0 flex-1 truncate" :title="channel.name">{{ channel.name }}</span>
+          <span class="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-xs text-slate-600">
+            <span class="h-1.5 w-1.5 rounded-full" :class="statusOf(channel).color" aria-hidden="true"></span>
+            {{ statusOf(channel).label }}
+          </span>
+        </button>
         </nav>
-      </aside>
+      </div>
 
-      <section class="scroll-thin min-w-0 pb-6 lg:flex-1 lg:overflow-y-auto lg:pr-1">
-        <div v-if="loading" class="space-y-4">
-          <div class="h-8 w-40 animate-pulse rounded-lg bg-panel"></div>
-          <div class="h-64 animate-pulse rounded-2xl bg-panel"></div>
-          <div class="h-40 animate-pulse rounded-2xl bg-panel"></div>
+      <form ref="editForm" class="w-full min-w-0 max-w-xl" @submit.prevent="save">
+        <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-3 pb-4 sm:px-4">
+          <div class="min-w-0">
+            <h2 ref="detailHeading" tabindex="-1" class="break-words text-[22px] font-semibold text-slate-900 focus:outline-none">{{ active.name }}</h2>
+            <p class="mt-0.5 text-sm text-slate-600">{{ active.typeName ?? active.type }}</p>
+          </div>
+          <div>
+            <div class="flex items-center gap-2">
+              <span class="text-sm text-slate-700">启用</span>
+              <ToggleSwitch :model-value="draft.enabled" :disabled="saving" :label="`启用 ${active.name}`" @update:model-value="setEnabled" />
+            </div>
+            <p v-if="fieldErrors.enabled" role="alert" class="mt-1 text-xs text-red-700">{{ fieldErrors.enabled }}</p>
+          </div>
         </div>
 
-        <div
-          v-else-if="loadError"
-          class="flex items-start gap-2.5 rounded-2xl bg-red-50 px-4 py-3.5 text-red-700"
-          role="alert"
-        >
-          <AlertTriangle :size="16" class="mt-0.5 shrink-0" />
-          <div class="min-w-0 text-[13px] leading-relaxed">
-            <p>{{ loadError }}</p>
-            <button
-              type="button"
-              class="mt-1 font-medium underline decoration-red-300 underline-offset-2 transition hover:decoration-red-500"
-              @click="load"
-            >
-              重试
+        <fieldset :key="editorVersion" :disabled="saving" class="min-w-0 space-y-3 [--settings-label-width:7rem]">
+          <section v-for="group in draft.groups" :key="group.id" class="pt-3 pb-2 sm:px-4">
+            <div class="flex items-center gap-2 pb-1">
+              <span aria-hidden="true" class="h-4 w-1 shrink-0 rounded-full bg-brand-400"></span>
+              <h3 class="text-sm font-semibold text-brand-800">{{ group.title }}</h3>
+            </div>
+            <SchemaField
+              v-for="field in group.fields"
+              :key="field.key"
+              :field="field"
+              :model-value="field.value"
+              :error="fieldErrors[field.key]"
+              @update:model-value="updateField(field.key, $event)"
+            />
+          </section>
+        </fieldset>
+
+        <div class="flex flex-wrap items-center gap-3 py-3 sm:px-4">
+          <div class="min-w-0 grow text-xs" aria-live="polite">
+            <p v-if="saveError" class="text-red-700" role="alert">{{ saveError }}</p>
+            <p v-else-if="active.restartRequired" class="text-shadow-yellow-200">已保存，重启后生效</p>
+          </div>
+          <div class="ml-auto flex shrink-0 gap-1.5">
+            <button type="button" :disabled="!dirty || saving" class="press grid h-11 w-11 place-items-center rounded-lg text-slate-500 hover:bg-panel hover:text-slate-800 disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent sm:h-9 sm:w-9" aria-label="撤销更改" title="撤销更改" @click="select(active)">
+              <Undo2 :size="15" aria-hidden="true" />
+            </button>
+            <button type="submit" :disabled="!dirty || saving" class="press inline-flex h-11 min-w-27 items-center justify-center gap-1.5 rounded-lg bg-brand-300 px-3 text-[13px] font-medium text-brand-800 hover:bg-brand-400 hover:text-white disabled:cursor-default disabled:opacity-40 disabled:hover:bg-brand-300 disabled:hover:text-brand-800 sm:h-9">
+              <Loader2 v-if="saving" :size="14" class="animate-spin" aria-hidden="true" />
+              <Save v-else :size="14" aria-hidden="true" />
+              {{ saving ? '保存中' : '保存更改' }}
             </button>
           </div>
         </div>
-
-        <div
-          v-else-if="!active"
-          class="rounded-2xl bg-panel px-6 py-16 text-center text-[13px] text-slate-400"
-        >
-          还没有可配置的频道
-        </div>
-
-        <template v-else>
-          <div class="flex flex-wrap items-start justify-between gap-3 sm:gap-6">
-            <div class="flex min-w-0 items-center gap-2.5">
-              <h2
-                class="truncate text-[18px] font-semibold tracking-tight text-slate-900 sm:text-[21px]"
-              >
-                {{ active.name }}
-              </h2>
-              <span
-                class="shrink-0 rounded-full px-2.5 py-0.5 text-[11px]"
-                :class="statusMeta[active.status].pill"
-              >
-                {{ statusMeta[active.status].label }}
-              </span>
-            </div>
-
-            <div class="flex shrink-0 items-center gap-2.5">
-              <span class="text-[12px] text-slate-400">启用</span>
-              <ToggleSwitch
-                :model-value="active.enabled"
-                :label="`启用 ${active.name}`"
-                @update:model-value="setEnabled(active, $event)"
-              />
-            </div>
-          </div>
-
-          <div class="mt-5 space-y-4">
-            <section v-for="group in active.groups" :key="group.id" class="rounded-2xl">
-              <div class="flex items-center gap-2 px-4 pt-4 pb-1 sm:px-6">
-                <span class="h-4 w-1 shrink-0 rounded-full bg-brand-400"></span>
-                <h3 class="text-[13px] font-semibold text-brand-800">{{ group.title }}</h3>
-              </div>
-
-              <div class="px-4 pb-2 sm:px-6">
-                <SchemaField
-                  v-for="field in group.fields"
-                  :key="field.key"
-                  :field="field"
-                  :model-value="field.value"
-                  @update:model-value="updateField(active, field.key, $event)"
-                />
-              </div>
-            </section>
-          </div>
-        </template>
-      </section>
+      </form>
     </div>
 
+    <AddChannelDialog ref="addDialog" @created="onCreated" />
     <ConfirmDialog
       :open="!!confirmState"
       :title="confirmState?.title ?? ''"
-      :message="confirmState?.message"
       :confirm-text="confirmState?.confirmText"
       :danger="confirmState?.danger"
       @confirm="answerConfirm(true)"
@@ -380,3 +262,12 @@ onBeforeUnmount(() => {
     />
   </div>
 </template>
+
+<style scoped>
+.channel-add-button {
+  transition:
+    background-color 120ms ease-out,
+    transform 90ms ease,
+    opacity 120ms ease-out;
+}
+</style>

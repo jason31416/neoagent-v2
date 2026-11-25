@@ -5,11 +5,17 @@ import cn.jason31416.agent.CommandHandler
 import cn.jason31416.agent.hasPermission
 import cn.jason31416.database.db
 import cn.jason31416.framework.ChannelConfig
+import cn.jason31416.framework.ConfigManager
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import org.jetbrains.exposed.sql.Table
 import org.jetbrains.exposed.sql.insert
 import org.jetbrains.exposed.sql.transactions.transaction
 import java.io.File
+import java.io.IOException
+import java.nio.file.FileAlreadyExistsException
 
 
 object IMMessagesTable : Table("im_messages") {
@@ -31,9 +37,7 @@ class IMUser(val channel: Channel, val id: String, val displayName: String?=null
     }
 
     override fun hashCode(): Int {
-        var result = channel.hashCode()
-        result = 31 * result + id.hashCode()
-        return result
+        return 31 * channel.id.hashCode() + id.hashCode()
     }
 
     fun getKey(): String {
@@ -48,6 +52,7 @@ class IMUser(val channel: Channel, val id: String, val displayName: String?=null
 interface IMMessageComponent {
     // example: @jason31416
     data class Mention(val target: IMUser) : IMMessageComponent
+    data object MentionAll : IMMessageComponent
     data class TextMessage(val text: String): IMMessageComponent
 //    data class ImageMessage(val imageFile: File): IMMessageComponent
     data class FileMessage(val fileName: String, val fileFetcher: suspend ()->File?): IMMessageComponent
@@ -68,6 +73,7 @@ class IMMessageContent(val content: List<IMMessageComponent> = listOf<IMMessageC
         return content.map {
             when (it) {
                 is IMMessageComponent.Mention -> "@${it.target.id}"
+                IMMessageComponent.MentionAll -> "@all"
                 is IMMessageComponent.TextMessage -> it.text
                 is IMMessageComponent.FileMessage -> "[file:${it.fileName}]"
                 else -> "[unknown]"
@@ -93,6 +99,9 @@ class IMMessage(val id: String, val chat: IMChat, val sender: IMUser, val timest
 }
 
 class NotSupportedException(msg: String): Exception(msg)
+
+internal class ChannelInputException(val fields: Map<String, String>) : IllegalArgumentException()
+internal class ChannelConflictException : IllegalStateException()
 
 interface AgentInterface {
     fun getInterfaceID(): String
@@ -129,9 +138,9 @@ interface IMChat: AgentInterface {
         transaction(db) {
             IMMessagesTable.insert {
                 it[IMMessagesTable.id] = ret.id
-                it[IMMessagesTable.user] = channel.getSelfUser().getKey()
+                it[IMMessagesTable.user] = ret.sender.getKey()
                 it[IMMessagesTable.chat] = getKey()
-                it[IMMessagesTable.timestamp] = timestamp
+                it[IMMessagesTable.timestamp] = ret.timestamp
                 it[IMMessagesTable.message] = message.asString()
             }
         }
@@ -148,23 +157,108 @@ data class IMEvent(val chat: IMChat?, val type: String, val content: String)
  * The channel, which is an instance representing a platform connected to the Neoagent.
  * Actual handling is done by [ChannelHandler], while this class essentially acts as a bridge between the agent side and the channel side.
  */
-class Channel(val id: String,
-              val config: ChannelConfig,
-              private var channelHandler: ChannelHandler): AgentInterface {
+class Channel(private val channelHandler: ChannelHandler): AgentInterface {
+    val config: ChannelConfig = channelHandler.getConfig()
+    val id: String = config.id
+    val isConnected: Boolean get() = channelHandler.isConnected
+    private var initialSettings = settingsSnapshot()
+
     init {
         channelHandler.setChannel(this)
     }
 
     override fun getInterfaceID(): String = "channel-$id"
 
-    companion object {
-        val channels = listOf<Channel>()
+    fun start() = channelHandler.start()
+    fun stop() = channelHandler.stop()
 
-        fun constructChannelFromConfig(config: ChannelConfig) = Channel(
-            config.id,
-            config,
-            ChannelHandler.createChannelHandler(config.type!!)
-        )
+    private fun settingsSnapshot(): List<Any?> = listOf(config.enabled) +
+        config.sections.flatMap { section -> section.fieldList.map { it.value } }
+
+    @Synchronized
+    fun configView(): Map<String, Any?> {
+        val view = config.channelView(if (isConnected) "running" else "stopped")
+        val type = (view["type"] as? String).orEmpty()
+        return view + ("typeName" to ChannelHandler.displayName(type)) +
+            ("restartRequired" to (settingsSnapshot() != initialSettings))
+    }
+
+    @Synchronized
+    internal fun saveSettings(values: JsonObject, createType: String? = null): Map<String, Any?> {
+        val creating = createType != null
+        val enabledInput = values["enabled"]
+        val enabled = (enabledInput as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
+        val errors = channelHandler.validateSettings(values, creating).toMutableMap()
+        if (enabledInput != null && (creating || enabled == null)) {
+            errors["enabled"] = if (creating) "新频道默认停用" else "启用状态必须是布尔值"
+        }
+        if (errors.isNotEmpty()) throw ChannelInputException(errors)
+
+        ConfigManager.saveTransaction(config.path, create = creating) {
+            if (creating) {
+                config.type = createType
+                config.enabled = false
+            } else if (enabled != null) {
+                config.enabled = enabled
+            }
+            config.applyJson(values)
+        }
+        if (creating) initialSettings = settingsSnapshot()
+        return configView()
+    }
+
+    companion object {
+        @Volatile
+        var channels: List<Channel> = emptyList()
+            private set
+
+        @Synchronized
+        internal fun create(id: String?, type: String?, values: JsonObject): Map<String, Any?> {
+            val errors = mutableMapOf<String, String>()
+            val factory = type?.let { ChannelHandler.findFactory(it) }
+            when {
+                id.isNullOrEmpty() -> errors["id"] = "请输入频道标识"
+                !ChannelConfig.isValidId(id) -> errors["id"] = "频道标识仅支持字母、数字、下划线和连字符"
+                id.equals("create", ignoreCase = true) -> errors["id"] = "此频道标识为保留字"
+                id.length > 251 -> errors["id"] = "频道标识不能超过 251 个字符"
+                channels.any { it.id.equals(id, ignoreCase = true) } || configExists(id) ->
+                    throw ChannelConflictException()
+            }
+            if (factory == null) errors["type"] = "请选择受支持的频道类型"
+            if (errors.isNotEmpty()) throw ChannelInputException(errors)
+
+            val channel = Channel(checkNotNull(factory)(checkNotNull(id)))
+            val view = try {
+                channel.saveSettings(values, createType = checkNotNull(type))
+            } catch (_: FileAlreadyExistsException) {
+                throw ChannelConflictException()
+            }
+            channels = (channels + channel).sortedBy { it.id }
+            return view
+        }
+
+        private fun configExists(id: String): Boolean {
+            val directory = ChannelConfig.directory
+            if (!directory.exists()) return false
+            val files = directory.list() ?: throw IOException("Cannot list channel configs")
+            return files.any { it.equals("$id.yml", ignoreCase = true) }
+        }
+
+        @Synchronized
+        fun loadChannels() {
+            val directory = ChannelConfig.directory
+            if (!directory.exists()) return
+            check(channels.isEmpty()) { "Channels have already been loaded" }
+            val files = checkNotNull(directory.listFiles()) { "Cannot list channel configs in $directory" }
+            channels = files.asSequence()
+                .filter { it.isFile && it.extension == "yml" }
+                .sortedBy { it.name }
+                .map { file ->
+                    val id = file.nameWithoutExtension
+                    Channel(ChannelHandler.createChannelHandler(ChannelConfig.readType(id), id))
+                }
+                .toList()
+        }
     }
 
     fun getSelfUser(): IMUser = channelHandler.getSelfUser()
@@ -216,14 +310,50 @@ class Channel(val id: String,
  */
 interface ChannelHandler {
     companion object {
-        private val channelHandlers = mutableMapOf<String, ()->ChannelHandler>()
-        fun registerChannelHandler(id: String, channelHandler: ()->ChannelHandler) {
-            channelHandlers[id] = channelHandler
+        private data class Registration(
+            val name: String,
+            val defaultConfig: () -> ChannelConfig,
+            val factory: (channelID: String) -> ChannelHandler,
+        )
+
+        private val channelHandlers = mutableMapOf<String, Registration>()
+
+        /** [defaultConfig] constructs the settings declaration without loading a saved channel. */
+        fun registerChannelHandler(
+            id: String,
+            name: String,
+            defaultConfig: () -> ChannelConfig,
+            channelHandler: (channelID: String) -> ChannelHandler,
+        ) {
+            check(channelHandlers.putIfAbsent(id, Registration(name, defaultConfig, channelHandler)) == null) {
+                "Channel handler '$id' is already registered"
+            }
         }
-        fun createChannelHandler(id: String): ChannelHandler {
-            return channelHandlers[id]!!()
+
+        internal fun findFactory(id: String): ((String) -> ChannelHandler)? = channelHandlers[id]?.factory
+
+        internal fun displayName(id: String): String = channelHandlers[id]?.name ?: id
+
+        internal fun typesView(): List<Map<String, Any?>> = channelHandlers.map { (id, registration) ->
+            linkedMapOf(
+                "id" to id,
+                "name" to registration.name,
+                "groups" to registration.defaultConfig().defaultSectionsView(),
+            )
+        }
+
+        fun createChannelHandler(id: String, channelID: String): ChannelHandler {
+            val factory = findFactory(id) ?: error("Channel '$channelID' has unknown type '$id'")
+            return factory(channelID)
         }
     }
+
+    val isConnected: Boolean
+    fun validateSettings(values: JsonObject, creating: Boolean): Map<String, String> = emptyMap()
+    fun start()
+    fun stop()
+    fun getConfig(): ChannelConfig
+
     fun setChannel(channel: Channel)
 
     fun getChatFromId(id: String): IMChat?

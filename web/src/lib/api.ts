@@ -3,7 +3,7 @@ import { currentToken, signOut } from './auth'
 export class ApiError extends Error {
   readonly status: number
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, readonly fields: Record<string, string> = {}) {
     super(message)
     this.name = 'ApiError'
     this.status = status
@@ -121,13 +121,22 @@ export interface SchemaGroup {
   fields: SchemaField[]
 }
 
+export interface ChannelType {
+  id: string
+  name: string
+  groups: SchemaGroup[]
+}
+
 export type ChannelStatus = 'running' | 'stopped' | 'error' | 'idle'
 
 export interface ChannelConfig {
   id: string
+  type: string
+  typeName: string
   name: string
   enabled: boolean
   status: ChannelStatus
+  restartRequired?: boolean
   groups: SchemaGroup[]
 }
 
@@ -192,13 +201,19 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
 
   if (!response.ok) {
     let message = describeStatus(response.status)
+    let fields: Record<string, string> = {}
     try {
-      const parsed = JSON.parse(await response.text()) as { error?: unknown }
+      const parsed = JSON.parse(await response.text()) as { error?: unknown; fields?: unknown }
       if (typeof parsed.error === 'string' && parsed.error) message = parsed.error
+      if (parsed.fields && typeof parsed.fields === 'object' && !Array.isArray(parsed.fields)) {
+        fields = Object.fromEntries(
+          Object.entries(parsed.fields).filter((entry): entry is [string, string] => typeof entry[1] === 'string'),
+        )
+      }
     } catch {
-      // 后端没给 JSON 就用状态码的通用说明。
+      // Fall back to the status text when there is no JSON error body.
     }
-    throw new ApiError(response.status, message)
+    throw new ApiError(response.status, message, fields)
   }
 
   const text = await response.text()
@@ -250,9 +265,16 @@ export const api = {
 
   channels: () => request<{ channels: ChannelConfig[] }>('/api/channels'),
 
-  /** 整页提交：只传改动过的频道也行，服务端按 key 合并。 */
-  saveChannels: (values: Record<string, Record<string, unknown>>) =>
-    request<{ channels: ChannelConfig[] }>('/api/channels', { method: 'POST', body: { values } }),
+  channelTypes: () => request<{ types: ChannelType[] }>('/api/channels/types'),
+
+  createChannel: (body: { id: string; type: string; values: Record<string, SchemaValue> }) =>
+    request<{ channel: ChannelConfig }>('/api/channels/create', { method: 'POST', body }),
+
+  saveChannel: (id: string, values: Record<string, SchemaValue>) =>
+    request<{ channel: ChannelConfig }>(`/api/channels/${encodeURIComponent(id)}`, {
+      method: 'POST',
+      body: { values },
+    }),
 
   settings: () => request<{ groups: SchemaGroup[] }>('/api/settings'),
 

@@ -26,6 +26,10 @@
   --animate-grow: grow 620ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
+@utility dialog-field-control {
+  @apply h-11 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-800 outline-none transition-[border-color,box-shadow] duration-120 ease-out placeholder:text-slate-400 focus:border-brand-400 focus:ring-2 focus:ring-brand-100 disabled:cursor-not-allowed disabled:bg-panel disabled:text-slate-400 aria-invalid:border-red-400;
+}
+
 @keyframes rise {
   from {
     opacity: 0;

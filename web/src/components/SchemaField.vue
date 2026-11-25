@@ -1,17 +1,23 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, useId, watch } from 'vue'
 import { Copy, Plus, X } from 'lucide-vue-next'
 import SelectField from '@/components/SelectField.vue'
 import ToggleSwitch from '@/components/ToggleSwitch.vue'
+import FormNotice from '@/components/FormNotice.vue'
 import type { SchemaField, SchemaValue } from '@/lib/api'
 
 const props = defineProps<{
   field: SchemaField
   modelValue: SchemaValue
+  error?: string
+  compact?: boolean
 }>()
 
 const emit = defineEmits<{ 'update:modelValue': [value: SchemaValue] }>()
 
+const inputId = useId()
+const errorId = `${inputId}-error`
+const secretInput = ref<HTMLInputElement>()
 const replacing = ref(false)
 const secretDraft = ref('')
 let secretOriginal = ''
@@ -42,6 +48,11 @@ function onNumberInput(event: Event) {
   update(raw ? Number(raw) : 0)
 }
 
+function onCompactNumberInput(event: Event) {
+  const value = (event.target as HTMLInputElement).valueAsNumber
+  update(Number.isFinite(value) ? value : null)
+}
+
 function addTag() {
   const next = draftTag.value.trim()
   if (!next) return
@@ -57,6 +68,7 @@ function startReplace() {
   secretOriginal = typeof props.modelValue === 'string' ? props.modelValue : ''
   secretDraft.value = ''
   replacing.value = true
+  void nextTick(() => secretInput.value?.focus())
 }
 
 function onSecretInput(event: Event) {
@@ -82,43 +94,63 @@ async function copyValue() {
 </script>
 
 <template>
-  <!-- 输入框类控件窄屏上下排；switch 一直是「左标签右开关」，宽屏统一回到 190px 标签列。 -->
   <div
-    class="grid items-start gap-y-1.5 py-3.5 lg:grid-cols-[190px_minmax(0,1fr)] lg:gap-x-8 lg:gap-y-2"
-    :class="
+    class="grid min-w-0 items-start gap-y-1.5"
+    :class="[
+      compact ? 'py-2.5' : 'py-3.5 lg:grid-cols-[var(--settings-label-width,190px)_minmax(0,1fr)] lg:gap-x-8 lg:gap-y-2',
       field.type === 'switch'
-        ? 'grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 lg:items-start'
-        : 'grid-cols-1'
-    "
+        ? 'grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3'
+        : 'grid-cols-1',
+    ]"
   >
     <div>
-      <label class="flex min-h-8 items-center gap-1 text-[13px] text-slate-700 md:h-9">
+      <label :for="inputId" class="flex items-center gap-1 text-sm text-slate-700" :class="compact ? '' : 'min-h-8 md:h-9'">
         {{ field.label }}<span v-if="field.required" class="text-red-400">*</span>
+        <span v-else-if="compact && field.type === 'secret'" class="text-xs text-slate-500">可选</span>
       </label>
       <p v-if="field.help" class="mt-1 text-[11.5px] leading-relaxed text-slate-400">
         {{ field.help }}
       </p>
     </div>
 
-    <div class="flex min-w-0 lg:justify-end">
+    <div class="flex min-w-0 flex-col" :class="compact ? '' : 'lg:items-end'">
       <textarea
         v-if="field.type === 'textarea'"
         :value="textValue"
         rows="3"
         :disabled="field.disabled"
         :placeholder="field.placeholder ?? undefined"
+        :id="inputId"
+        :aria-invalid="Boolean(error)"
+        :aria-describedby="error ? errorId : undefined"
         class="w-full resize-none rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-[13px] leading-relaxed text-slate-800 outline-none transition duration-150 placeholder:text-slate-300 focus:border-brand-400 focus:ring-4 focus:ring-brand-300/25 disabled:cursor-not-allowed disabled:bg-panel disabled:text-slate-400 md:max-w-120"
         @input="update(($event.target as HTMLTextAreaElement).value)"
       ></textarea>
 
+      <input
+        v-else-if="field.type === 'secret' && compact"
+        :id="inputId"
+        :value="textValue"
+        type="password"
+        autocomplete="new-password"
+        :disabled="field.disabled"
+        :aria-invalid="Boolean(error)"
+        :aria-describedby="error ? errorId : undefined"
+        class="dialog-field-control"
+        @input="update(($event.target as HTMLInputElement).value)"
+      />
+
       <div v-else-if="field.type === 'secret'" class="flex w-full items-center gap-2 md:max-w-95">
         <template v-if="replacing">
           <input
+            :id="inputId"
+            ref="secretInput"
             :value="secretDraft"
-            type="text"
-            autocomplete="off"
-            spellcheck="false"
-            placeholder="输入新的密钥"
+            type="password"
+            autocomplete="new-password"
+            :disabled="field.disabled"
+            :aria-invalid="Boolean(error)"
+            :aria-describedby="error ? errorId : undefined"
             class="h-11 min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-3 font-mono text-[12px] text-slate-800 outline-none transition duration-150 focus:border-brand-400 focus:ring-4 focus:ring-brand-300/25 md:h-9"
             @input="onSecretInput"
           />
@@ -178,6 +210,19 @@ async function copyValue() {
         />
       </div>
 
+      <select
+        v-else-if="field.type === 'select' && compact"
+        :id="inputId"
+        :value="textValue"
+        :disabled="field.disabled"
+        :aria-invalid="Boolean(error)"
+        :aria-describedby="error ? errorId : undefined"
+        class="h-11 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm outline-none focus:border-brand-400 focus:ring-2 focus:ring-brand-100 aria-invalid:border-red-400"
+        @change="update(($event.target as HTMLSelectElement).value)"
+      >
+        <option v-for="option in field.options" :key="option.value" :value="option.value">{{ option.label }}</option>
+      </select>
+
       <div v-else-if="field.type === 'select'" class="w-full md:max-w-55">
         <SelectField
           :model-value="String(modelValue ?? '')"
@@ -225,13 +270,17 @@ async function copyValue() {
       <div v-else-if="field.type === 'number'" class="w-full md:max-w-37.5">
         <span class="relative block">
           <input
-            :value="numberText"
-            type="text"
-            inputmode="numeric"
+            :id="inputId"
+            :value="compact ? modelValue : numberText"
+            :type="compact ? 'number' : 'text'"
+            :inputmode="compact ? 'decimal' : 'numeric'"
+            :step="compact ? 'any' : undefined"
             :disabled="field.disabled"
             :placeholder="field.placeholder ?? undefined"
-            class="h-11 w-full rounded-lg border border-slate-200 bg-white px-3 text-[13px] tabular-nums text-slate-800 outline-none transition duration-150 placeholder:text-slate-300 focus:border-brand-400 focus:ring-4 focus:ring-brand-300/25 disabled:cursor-not-allowed disabled:bg-panel disabled:text-slate-400 md:h-9"
-            @input="onNumberInput"
+            :aria-invalid="Boolean(error)"
+            :aria-describedby="error ? errorId : undefined"
+            class="h-11 w-full rounded-lg border border-slate-200 bg-white px-3 text-[13px] tabular-nums text-slate-800 outline-none transition duration-150 placeholder:text-slate-300 focus:border-brand-400 focus:ring-4 focus:ring-brand-300/25 disabled:cursor-not-allowed disabled:bg-panel disabled:text-slate-400 aria-invalid:border-red-400 md:h-9"
+            @input="compact ? onCompactNumberInput($event) : onNumberInput($event)"
           />
           <span
             v-if="field.unit"
@@ -244,13 +293,19 @@ async function copyValue() {
 
       <input
         v-else
+        :id="inputId"
         :value="textValue"
         type="text"
         :disabled="field.disabled"
         :placeholder="field.placeholder ?? undefined"
-        class="h-11 w-full rounded-lg border border-slate-200 bg-white px-3 text-[13px] text-slate-800 outline-none transition duration-150 placeholder:text-slate-300 focus:border-brand-400 focus:ring-4 focus:ring-brand-300/25 disabled:cursor-not-allowed disabled:bg-panel disabled:text-slate-400 md:h-9 md:max-w-95"
+        :aria-invalid="Boolean(error)"
+        :aria-describedby="error ? errorId : undefined"
+        :class="compact ? 'dialog-field-control' : 'h-11 w-full rounded-lg border border-slate-200 bg-white px-3 text-[13px] text-slate-800 outline-none transition duration-150 placeholder:text-slate-300 focus:border-brand-400 focus:ring-4 focus:ring-brand-300/25 disabled:cursor-not-allowed disabled:bg-panel disabled:text-slate-400 aria-invalid:border-red-400 md:h-9 md:max-w-95'"
         @input="update(($event.target as HTMLInputElement).value)"
       />
+      <FormNotice :id="errorId" :message="error" class="w-full" :class="compact ? '' : 'md:max-w-95'" v-slot="{ message }">
+        <p class="break-words pt-1.5 text-xs text-red-700">{{ message }}</p>
+      </FormNotice>
     </div>
   </div>
 </template>

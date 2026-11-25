@@ -1,6 +1,5 @@
 package cn.jason31416.config
 
-import cn.jason31416.framework.ChannelConfig
 import cn.jason31416.framework.Config
 import cn.jason31416.framework.ConfigSection
 
@@ -30,8 +29,4 @@ object SystemConfig : Config("config/system.yml") {
 
 object AppConfigs {
     val system: SystemConfig = SystemConfig
-
-    // todo: remove
-    val channels: List<ChannelConfig> = listOf(
-    )
 }

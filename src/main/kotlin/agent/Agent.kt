@@ -8,6 +8,8 @@ import cn.jason31416.providers.ModelProviderManager
 import com.charleskorn.kaml.Yaml
 import io.ktor.utils.io.CancellationException
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -146,6 +148,15 @@ data class AgentConfig(
     val allowedTools: List<String>
 )
 
+object SystemPrompt {
+    var basePrompt: String
+
+    init {
+        basePrompt = SystemPrompt.javaClass.classLoader.getResourceAsStream("system_prompt.md")!!
+            .bufferedReader().use { it.readText() }
+    }
+}
+
 /**
  * A single persistent agent's instance.
  *
@@ -224,7 +235,7 @@ class Agent(
 
     // The interfaces (IMChat or Channel) that the agent handle.
 
-    val context = AgentContext({"TODO"}, id)
+    val context = AgentContext({ "${SystemPrompt.basePrompt}\n\n${agentConfig.identity}"}, id)
     val agentLoop = AgentLoop(
         model = { ModelProviderManager.getModel(agentConfig.model)?: error("Agent $id: model '${agentConfig.model}' not found") },
         context = context,
@@ -250,7 +261,11 @@ class Agent(
 
                     try {
                         // todo: Make this split configurable.
-                        str.split("\n\n").forEach { currentChat!!.sendMessage(IMMessageContent().text(it)) }
+                        agentLoop.writeAgentLog(File("debug_agent_log.txt"))
+                        str.split("\n\n").forEach {
+                            currentChat!!.sendMessage(IMMessageContent().text(it))
+                            delay(350)
+                        }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
@@ -284,6 +299,7 @@ class Agent(
                         content.add("@${it.target.displayName} (${it.target.id})")
                     }
                 }
+                IMMessageComponent.MentionAll -> content.add("@all")
                 is IMMessageComponent.TextMessage -> {
                     content.add(it.text)
                 }

@@ -2,6 +2,10 @@ package cn.jason31416.panel
 
 import cn.jason31416.NeoagentRuntime
 import cn.jason31416.NeoagentRuntime.generateSecret
+import cn.jason31416.channel.Channel
+import cn.jason31416.channel.ChannelConflictException
+import cn.jason31416.channel.ChannelHandler
+import cn.jason31416.channel.ChannelInputException
 import cn.jason31416.config.AppConfigs
 import cn.jason31416.database.DatabaseHandler
 import cn.jason31416.framework.ConfigManager
@@ -16,6 +20,8 @@ import io.ktor.server.routing.Routing
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.websocket.webSocket
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
 import org.jetbrains.exposed.sql.selectAll
@@ -24,6 +30,7 @@ import org.jetbrains.exposed.sql.upsert
 import org.kotlincrypto.hash.sha2.SHA256
 import java.security.SecureRandom
 import java.util.Date
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Duration.Companion.days
 
 var frontendAuthorizationToken: String? = null
@@ -121,7 +128,7 @@ fun Routing.apiRoutes() {
                     "statistics" to mapOf(
                         "running" to System.currentTimeMillis() - NeoagentRuntime.launchTime,
                         "agents" to 1, // todo: How many active agents are running
-                        "channels" to 1, // todo: How many active channels are connected
+                        "channels" to Channel.channels.count { it.isConnected },
                         "dailyTokenUsage" to mapOf<Long, Int>(tmpToday-5 to 100000, tmpToday-4 to 10000, tmpToday-3 to 4013232, tmpToday-2 to 5421399, tmpToday-1 to 823102, tmpToday to 4492137), // todo: bar graph/line graph of token usage
                         "dailyMessagesHandled" to mapOf<Long, Int>(tmpToday-5 to 1, tmpToday-4 to 1, tmpToday-3 to 4, tmpToday-2 to 5, tmpToday-1 to 1, tmpToday to 4), // todo: bar graph/line graph of number of messages handled each day
                         "systemInfo" to mapOf(
@@ -170,36 +177,86 @@ fun Routing.apiRoutes() {
         }
 
         get("/api/channels") {
-            call.respondObj("channels" to AppConfigs.channels.map { it.channelView() })
+            val channels = withContext(Dispatchers.IO) { Channel.channels.map { it.configView() } }
+            call.respondObj("channels" to channels)
         }
 
-        post("/api/channels") {
-            val body = runCatching { call.receive<JsonObject>() }.getOrNull()
-            if (body == null) {
-                call.respond(HttpStatusCode.BadRequest, errorBody("请求体不是合法的 JSON"))
-                return@post
-            }
+        get("/api/channels/types") {
+            call.respondObj("types" to ChannelHandler.typesView())
+        }
 
-            val submitted = body["values"] as? JsonObject ?: JsonObject(emptyMap())
-
-            ConfigManager.batch {
-                for ((channelId, payload) in submitted) {
-                    val channel = AppConfigs.channels.firstOrNull { it.id == channelId } ?: continue
-                    val incoming = payload as? JsonObject ?: continue
-
-                    (incoming["enabled"] as? JsonPrimitive)?.let { element ->
-                        channel.enabled = element.booleanOrNull ?: false
+        post("/api/channels/create") {
+            call.channelOperation {
+                val body = receiveChannelBody()
+                val values = body.channelValues()
+                val existing = Channel.channels.firstOrNull { it.id == "create" }
+                // Older installations may already have a channel named after this route.
+                if (existing != null && "id" !in body && "type" !in body) {
+                    respondObj("channel" to withContext(Dispatchers.IO) { existing.saveSettings(values) })
+                } else {
+                    val channel = withContext(Dispatchers.IO) {
+                        Channel.create(body.channelString("id"), body.channelString("type"), values)
                     }
-                    channel.applyJson(incoming)
+                    respond(HttpStatusCode.Created, buildJsonObject { put("channel", channel.toJsonElement()) })
                 }
             }
+        }
 
-            call.respondObj("channels" to AppConfigs.channels.map { it.channelView() })
+        post("/api/channels/{id}") {
+            call.channelOperation {
+                val id = call.parameters["id"]
+                val channel = Channel.channels.firstOrNull { it.id == id }
+                if (channel == null) {
+                    respond(HttpStatusCode.NotFound, errorBody("频道不存在"))
+                } else {
+                    val values = receiveChannelBody().channelValues()
+                    // Saving does not modify the active connection.
+                    respondObj("channel" to withContext(Dispatchers.IO) { channel.saveSettings(values) })
+                }
+            }
         }
 
         // todo: agents monitor api
 
         // websocket: one master connection to push notifications/send messages for all agents
+    }
+}
+
+private class MalformedChannelRequest(message: String) : IllegalArgumentException(message)
+
+private suspend fun ApplicationCall.receiveChannelBody(): JsonObject = try {
+    receive<JsonObject>()
+} catch (e: CancellationException) {
+    throw e
+} catch (_: Exception) {
+    throw MalformedChannelRequest("请求体不是合法的 JSON")
+}
+
+private fun JsonObject.channelValues(): JsonObject = this["values"] as? JsonObject
+    ?: throw MalformedChannelRequest("频道设置必须是对象")
+
+private fun JsonObject.channelString(key: String): String? =
+    (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
+
+private suspend fun ApplicationCall.channelOperation(block: suspend ApplicationCall.() -> Unit) {
+    try {
+        block(this)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: MalformedChannelRequest) {
+        respond(HttpStatusCode.BadRequest, buildJsonObject { put("error", e.message) })
+    } catch (e: ChannelInputException) {
+        respond(HttpStatusCode.BadRequest, buildJsonObject {
+            put("error", "请检查频道设置")
+            put("fields", e.fields.toJsonElement())
+        })
+    } catch (_: ChannelConflictException) {
+        respond(HttpStatusCode.Conflict, buildJsonObject {
+            put("error", "频道标识已存在")
+            put("fields", buildJsonObject { put("id", "频道标识已存在") })
+        })
+    } catch (_: Exception) {
+        respond(HttpStatusCode.InternalServerError, buildJsonObject { put("error", "无法保存频道设置") })
     }
 }
 

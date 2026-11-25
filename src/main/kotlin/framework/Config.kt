@@ -4,9 +4,11 @@ import kotlinx.serialization.json.*
 import org.yaml.snakeyaml.DumperOptions
 import org.yaml.snakeyaml.Yaml
 import java.io.File
+import java.nio.channels.FileChannel
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 
 enum class ConfigFieldType(val wireName: String) {
     TEXT("text"),
@@ -49,25 +51,42 @@ class ConfigField<T>(
     }
 
     internal fun setJson(element: JsonElement) {
+        if (type == ConfigFieldType.SECRET) {
+            val secret = (element as? JsonPrimitive)?.takeIf { it.isString }?.content
+                ?: error("Secret '$key' must be a string")
+            if (secret != SECRET_MASK) configSection.write(key, secret)
+            return
+        }
         configSection.write(key, encode(decode(element.toPlainValue())))
     }
 
-    fun toView(): Map<String, Any?> = linkedMapOf(
-        "key" to key,
-        "label" to label,
-        "type" to type.wireName,
-        "help" to help,
-        "required" to required,
-        "unit" to unit,
-        "placeholder" to placeholder,
-        "options" to options.map {
-            linkedMapOf("value" to it.value, "label" to it.label)
-        },
-        "disabled" to disabled,
-        "value" to value,
-        // 先不做 secret 掩码；接面板时再打开。
-        "masked" to false,
-    )
+    fun toView(): Map<String, Any?> = renderView(value)
+
+    internal fun defaultView(): Map<String, Any?> =
+        renderView(if (type == ConfigFieldType.SECRET) "" else defaultValue)
+
+    private fun renderView(current: Any?): Map<String, Any?> {
+        val masked = type == ConfigFieldType.SECRET && (current as String).isNotEmpty()
+        return linkedMapOf(
+            "key" to key,
+            "label" to label,
+            "type" to type.wireName,
+            "help" to help,
+            "required" to required,
+            "unit" to unit,
+            "placeholder" to placeholder,
+            "options" to options.map {
+                linkedMapOf("value" to it.value, "label" to it.label)
+            },
+            "disabled" to disabled,
+            "value" to if (masked) SECRET_MASK else current,
+            "masked" to masked,
+        )
+    }
+
+    internal companion object {
+        const val SECRET_MASK = "••••••••"
+    }
 
     @Suppress("UNCHECKED_CAST")
     private fun decode(raw: Any?): T = when (type) {
@@ -373,10 +392,14 @@ open class ConfigSection(
         disabled = disabled,
     )
 
-    fun toView(): Map<String, Any?> = linkedMapOf(
+    fun toView(): Map<String, Any?> = renderView { it.toView() }
+
+    internal fun defaultView(): Map<String, Any?> = renderView { it.defaultView() }
+
+    private fun renderView(fieldView: (ConfigField<*>) -> Map<String, Any?>): Map<String, Any?> = linkedMapOf(
         "id" to id,
         "title" to title,
-        "fields" to _fields.map { it.toView() },
+        "fields" to _fields.map(fieldView),
     )
 }
 
@@ -389,6 +412,12 @@ abstract class Config(
     fun sectionsView(): List<Map<String, Any?>> {
         validate()
         return sections.map { it.toView() }
+    }
+
+    /** Render a creation form without reading stored values. */
+    internal fun defaultSectionsView(): List<Map<String, Any?>> {
+        validate()
+        return sections.map { it.defaultView() }
     }
 
     /** 把前端提交的扁平 values 写进对应字段；未知 key 和只读项忽略。 */
@@ -420,14 +449,28 @@ abstract class Config(
     }
 }
 
-/** 频道配置：除 sections 外，还有前端顶部的 enabled */
-
-// todo: channel config应该不能reuse 现有的config相关内容，或者需要较大调整
-// 主要考虑：如何动态从配置中加载不同类型的channel config?
+/** Per-channel settings. The handler defines the sections; type and enabled are shared. */
 abstract class ChannelConfig(
     val id: String,
     val name: String,
-) : Config("channels/$id") {
+) : Config(pathFor(id)) {
+    companion object {
+        internal val directory = File("channels")
+        private val validId = Regex("[A-Za-z0-9_-]+")
+
+        internal fun isValidId(id: String): Boolean = validId.matches(id)
+
+        private fun pathFor(id: String): String {
+            require(isValidId(id)) { "Invalid channel ID: $id" }
+            return File(directory, "$id.yml").path
+        }
+
+        internal fun readType(id: String): String =
+            (ConfigManager.read(pathFor(id), ConfigManager.ROOT_SECTION, "type") as? String)
+                ?.takeIf { it.isNotBlank() }
+                ?: error("Channel '$id' is missing a valid type")
+    }
+
     var enabled: Boolean
         get() = (ConfigManager.read(path, ConfigManager.ROOT_SECTION, "enabled") as? Boolean)
             ?: false
@@ -442,12 +485,12 @@ abstract class ChannelConfig(
             ConfigManager.write(path, ConfigManager.ROOT_SECTION, "type", value)
         }
 
-    fun channelView(): Map<String, Any?> = linkedMapOf(
+    fun channelView(status: String): Map<String, Any?> = linkedMapOf(
         "id" to id,
         "type" to type,
         "name" to name,
         "enabled" to enabled,
-        "status" to "unknown",
+        "status" to status,
         "groups" to sectionsView(),
     )
 }
@@ -480,6 +523,7 @@ object ConfigManager {
     private val loadedPaths = mutableSetOf<String>()
     private val dirtyPaths = mutableSetOf<String>()
     private var saveSuppression = 0
+    private var transactionPath: String? = null
 
     @Synchronized
     internal fun read(path: String, sectionId: String, key: String): Any? {
@@ -491,16 +535,41 @@ object ConfigManager {
     internal fun write(path: String, sectionId: String, key: String, value: Any?) {
         ensureLoaded(path)
 
+        check(transactionPath == null || transactionPath == path)
         val sections = values.getOrPut(path) { LinkedHashMap() }
         val fields = sections.getOrPut(sectionId) { LinkedHashMap() }
 
         if (fields[key] == value) return
         fields[key] = value
+        if (transactionPath == path) return
 
         dirtyPaths.add(path)
         if (saveSuppression == 0) {
             save(path)
             dirtyPaths.remove(path)
+        }
+    }
+
+    /** Commit exactly one file, restoring its cached values if the edit or save fails. */
+    @Synchronized
+    internal fun <R> saveTransaction(path: String, create: Boolean = false, block: () -> R): R {
+        check(transactionPath == null)
+        val wasLoaded = path in loadedPaths
+        val previous = values[path]?.let { sections ->
+            LinkedHashMap(sections.mapValues { (_, fields) -> LinkedHashMap(fields) })
+        }
+        transactionPath = path
+        try {
+            val result = block()
+            writeFile(path, create)
+            dirtyPaths.remove(path)
+            return result
+        } catch (e: Throwable) {
+            if (previous == null) values.remove(path) else values[path] = previous
+            if (!wasLoaded) loadedPaths.remove(path)
+            throw e
+        } finally {
+            transactionPath = null
         }
     }
 
@@ -565,8 +634,9 @@ object ConfigManager {
             file.inputStream().use { stream ->
                 Yaml().load<Any?>(stream)
             }
-        } catch (e: Exception) {
-            System.err.println("[config] failed to read ${file.absolutePath}: ${e.message}")
+        } catch (_: Exception) {
+            // YAML parser messages can include the line containing a secret.
+            System.err.println("[config] failed to read ${file.absolutePath}")
             return null
         }
 
@@ -617,7 +687,15 @@ object ConfigManager {
     }
 
     private fun save(path: String) {
-        val file = File(path).absoluteFile
+        try {
+            writeFile(path)
+        } catch (_: Exception) {
+            System.err.println("[config] failed to save ${File(path).absolutePath}")
+        }
+    }
+
+    private fun writeFile(path: String, create: Boolean = false) {
+        val file = File(path).absoluteFile.toPath()
 
         val root = LinkedHashMap<String, Any?>()
         val configValues = values[path] ?: emptyMap()
@@ -634,28 +712,33 @@ object ConfigManager {
             }
         }
 
+        val parent = Files.createDirectories(file.parent)
+        val temp = Files.createTempFile(parent, ".config-", ".tmp")
         try {
-            file.parentFile?.mkdirs()
-
-            val temp = File(file.parentFile ?: File("."), "${file.name}.tmp")
-            temp.writeText(yamlWriter().dump(root))
-
-            try {
-                Files.move(
-                    temp.toPath(),
-                    file.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING,
-                    StandardCopyOption.ATOMIC_MOVE,
-                )
-            } catch (_: AtomicMoveNotSupportedException) {
-                Files.move(
-                    temp.toPath(),
-                    file.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING,
-                )
+            Files.writeString(temp, yamlWriter().dump(root))
+            if (transactionPath == path) {
+                FileChannel.open(temp, StandardOpenOption.WRITE).use { it.force(true) }
             }
-        } catch (e: Exception) {
-            System.err.println("[config] failed to save ${file.absolutePath}: ${e.message}")
+
+            if (create) {
+                // Publish the complete file atomically without replacing an existing config.
+                Files.createLink(file, temp)
+            } else {
+                try {
+                    Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+                } catch (_: AtomicMoveNotSupportedException) {
+                    if (transactionPath == path) throw AtomicMoveNotSupportedException(
+                        temp.toString(), file.toString(), "Config save requires an atomic move",
+                    )
+                    Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING)
+                }
+            }
+        } finally {
+            try {
+                Files.deleteIfExists(temp)
+            } catch (_: Exception) {
+                System.err.println("[config] failed to remove temporary file ${temp.fileName}")
+            }
         }
     }
 }

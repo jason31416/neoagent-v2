@@ -20,6 +20,7 @@ import {
   type ProviderStatus,
   type RemoteModel,
 } from '@/lib/api'
+import AdaptiveDialog from '@/components/AdaptiveDialog.vue'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import SelectField from '@/components/SelectField.vue'
 import ProviderPicker, { type ProviderPreset } from '@/components/ProviderPicker.vue'
@@ -69,6 +70,7 @@ const expanded = ref<string[]>([])
 const replacingKey = ref(false)
 const pendingKey = ref('')
 const newIdInput = ref<HTMLInputElement | null>(null)
+const providerPicker = ref<InstanceType<typeof ProviderPicker>>()
 const pickerOpen = ref(false)
 const selectingPreset = ref(false)
 
@@ -81,7 +83,9 @@ const viewKey = ref('')
 const removing = ref<string[]>([])
 let tabObserver: ResizeObserver | undefined
 
-const pullOpen = ref(false)
+const pullDialog = ref<InstanceType<typeof AdaptiveDialog> | null>(null)
+const pullTriggerEl = ref<HTMLButtonElement | null>(null)
+const pullHeadingEl = ref<HTMLHeadingElement | null>(null)
 const pullLoading = ref(false)
 const pullError = ref<string | null>(null)
 const remoteModels = ref<RemoteModel[]>([])
@@ -89,8 +93,13 @@ const pullSelected = ref<string[]>([])
 const pullQuery = ref('')
 const pullSearchEl = ref<HTMLInputElement | null>(null)
 const pullListEl = ref<HTMLElement | null>(null)
-/** 列表高度量一次就固定住，搜索时结果变少也不会把对话框抽短。 */
 const pullListHeight = ref<number | null>(null)
+const pullHasResults = computed(
+  () => !pullLoading.value && !pullError.value && remoteModels.value.length > 0,
+)
+let pullOpen = false
+let pullClosing = false
+let pullRequest = 0
 
 const filteredRemote = computed(() => {
   const query = pullQuery.value.trim().toLowerCase()
@@ -322,21 +331,28 @@ async function switchProvider(id: string) {
   openProvider(id)
 }
 
-function startNew() {
-  if (!busy.value) pickerOpen.value = true
+async function startNew() {
+  if (busy.value || pickerOpen.value || selectingPreset.value) return
+  const picker = providerPicker.value
+  if (!picker) return
+  pickerOpen.value = true
+  if (!(await picker.open())) pickerOpen.value = false
 }
 
 async function selectPreset(preset: ProviderPreset | null) {
-  if (busy.value || selectingPreset.value) return
+  const picker = providerPicker.value
+  if (!picker || !pickerOpen.value || busy.value || selectingPreset.value) return
   selectingPreset.value = true
-  let discard = false
   try {
-    discard = await ensureDiscard()
+    // The discard dialog must open after the native dialog has left the top layer.
+    await picker.close()
+    if (!(await ensureDiscard())) {
+      pickerOpen.value = (await providerPicker.value?.open(true)) ?? false
+      return
+    }
   } finally {
     selectingPreset.value = false
   }
-  if (!discard) return
-  pickerOpen.value = false
   idTouched.value = false
   idManuallyEdited.value = false
   activeId.value = newProviderId
@@ -658,10 +674,11 @@ function toggleSelectAll() {
 }
 
 async function openPull() {
-  if (!hasDraft.value || isNew.value || busy.value) return
+  if (!hasDraft.value || isNew.value || busy.value || pullOpen) return
   if (dirty.value && !(await save())) return
 
-  pullOpen.value = true
+  const request = ++pullRequest
+  const id = draft.value.id
   pullLoading.value = true
   pullError.value = null
   pullSelected.value = []
@@ -669,39 +686,61 @@ async function openPull() {
   pullQuery.value = ''
   pullListHeight.value = null
 
-  try {
-    const data = await api.remoteModels(draft.value.id)
-    remoteModels.value = data.models
-  } catch (error) {
-    pullError.value = messageOf(error)
-  } finally {
+  await nextTick()
+  if (request !== pullRequest) return
+  const dialog = pullDialog.value
+  if (!dialog?.show()) {
     pullLoading.value = false
+    return
+  }
+  pullOpen = true
+  pullHeadingEl.value?.focus({ preventScroll: true })
+
+  let models: RemoteModel[] = []
+  let errorMessage: string | null = null
+  try {
+    const data = await api.remoteModels(id)
+    models = data.models
+  } catch (error) {
+    errorMessage = messageOf(error)
   }
 
-  // 列表加载完量一次内容高度并固定下来：搜索时结果变少也不会把对话框抽短。
-  await nextTick()
-  pullListHeight.value = measurePullList()
+  if (request !== pullRequest) return
+  await dialog.resize(() => {
+    if (request !== pullRequest) return
+    remoteModels.value = models
+    pullError.value = errorMessage
+    pullLoading.value = false
+  })
 }
 
-function measurePullList(): number | null {
-  const el = pullListEl.value
-  if (!el) return null
-  // 窄屏弹窗贴底展开，列表要留出更多高度给标题、搜索栏和底部按钮。
-  const compact = window.matchMedia('(max-width: 639px)').matches
-  const min = compact ? 120 : 160
-  const max = Math.max(
-    min,
-    compact
-      ? Math.round(window.innerHeight * 0.42)
-      : Math.min(420, Math.round(window.innerHeight * 0.52)),
-  )
-  return Math.round(Math.min(Math.max(el.scrollHeight, min), max))
+async function closePull() {
+  if (!pullOpen || pullClosing) return
+  pullClosing = true
+  pullRequest++
+  await pullDialog.value?.close()
 }
 
-// 搜索框是条件渲染的，挂载出来就直接聚焦，打开后可以立刻敲字。
-watch(pullSearchEl, (el) => el?.focus(), { flush: 'post' })
+function onPullClosed() {
+  pullRequest++
+  pullOpen = false
+  pullClosing = false
+  pullLoading.value = false
+  void nextTick(() => pullTriggerEl.value?.focus({ preventScroll: true }))
+}
 
-function importSelected() {
+// Measure the unfiltered rows before fixing the visible list height.
+watch(
+  pullListEl,
+  (el) => {
+    if (el && pullListHeight.value === null) pullListHeight.value = el.scrollHeight + 1
+  },
+  { flush: 'post' },
+)
+watch(pullSearchEl, (el) => el?.focus({ preventScroll: true }), { flush: 'post' })
+
+async function importSelected() {
+  if (!pullOpen || pullClosing) return
   let firstUid: string | null = null
   for (const id of pullSelected.value) {
     if (isAdded(id)) continue
@@ -720,7 +759,7 @@ function importSelected() {
     if (!firstUid) firstUid = uid
   }
 
-  pullOpen.value = false
+  await closePull()
   if (!firstUid) return
 
   // 导入多个时只展开第一个，避免一次铺开一屏表单。
@@ -740,13 +779,7 @@ function handleBeforeUnload(event: BeforeUnloadEvent) {
 }
 
 function handleKeydown(event: KeyboardEvent) {
-  if (pickerOpen.value) return
-  if (event.key === 'Escape' && pullOpen.value) {
-    // 拉取列表可能很长，Esc 随时能退出。
-    event.preventDefault()
-    pullOpen.value = false
-    return
-  }
+  if (pickerOpen.value || pullOpen) return
 
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
     event.preventDefault()
@@ -803,6 +836,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  pullRequest++
   window.removeEventListener('beforeunload', handleBeforeUnload)
   window.removeEventListener('keydown', handleKeydown)
   if (savedTimer !== undefined) window.clearTimeout(savedTimer)
@@ -1107,6 +1141,7 @@ onBeforeUnmount(() => {
                     class="flex items-center gap-1.5 text-[12px] text-slate-500 transition-colors hover:text-brand-700 disabled:cursor-default disabled:opacity-40 disabled:hover:text-slate-500"
                     :disabled="isNew || pullLoading"
                     :title="isNew ? '保存后才能拉取模型' : undefined"
+                    ref="pullTriggerEl"
                     @click="openPull"
                   >
                     <Loader2 v-if="pullLoading" :size="12" class="animate-spin" />
@@ -1323,203 +1358,183 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
-    <ProviderPicker
-      :open="pickerOpen"
-      :disabled="selectingPreset"
-      @close="pickerOpen = false"
-      @select="selectPreset"
-    />
+    <ProviderPicker ref="providerPicker" @close="pickerOpen = false" @select="selectPreset" />
 
-    <!-- 拉取模型 -->
-    <Teleport to="body">
-      <Transition name="dialog">
-        <div
-          v-if="pullOpen"
-          class="fixed inset-0 z-40 flex items-end justify-center bg-slate-900/20 sm:items-center sm:px-6"
-          @click.self="pullOpen = false"
-        >
+    <AdaptiveDialog
+      ref="pullDialog"
+      :class="{ 'model-pull-results': pullHasResults }"
+      labelledby="pull-models-title"
+      :style="pullListHeight === null ? undefined : { '--pull-list-height': `${pullListHeight}px` }"
+      dismiss-on-backdrop
+      wide
+      @closed="onPullClosed"
+    >
+      <template #header>
+        <header class="shrink-0">
           <div
-            class="dialog-panel flex max-h-[88dvh] w-full flex-col overflow-hidden rounded-t-2xl bg-white shadow-2xl sm:max-h-[min(78vh,660px)] sm:w-140 sm:max-w-full sm:rounded-2xl"
+            class="flex shrink-0 items-start justify-between gap-4 px-4 pb-3 pt-4 sm:px-6 sm:pb-4 sm:pt-6"
           >
-            <div
-              class="flex shrink-0 items-start justify-between gap-4 px-4 pb-3 pt-4 sm:px-6 sm:pb-4 sm:pt-6"
-            >
-              <div class="min-w-0">
-                <p class="truncate text-[15px] font-medium text-slate-900">
-                  从 {{ draft.name.trim() || '提供商' }} 拉取模型
-                </p>
-                <p
-                  v-if="!pullLoading && !pullError && remoteModels.length"
-                  class="mt-1 text-[11px] text-slate-400"
-                >
-                  共 {{ remoteModels.length }} 个，已添加 {{ addedRemoteCount }} 个
-                </p>
-              </div>
-              <button
-                type="button"
-                class="grid h-8 w-8 shrink-0 place-items-center rounded-lg text-slate-400 transition-colors hover:bg-panel hover:text-slate-600"
-                @click="pullOpen = false"
+            <div class="min-w-0">
+              <h2
+                id="pull-models-title"
+                ref="pullHeadingEl"
+                tabindex="-1"
+                class="truncate text-[15px] font-medium text-slate-900 focus:outline-none"
               >
-                <X :size="15" :stroke-width="2.2" />
-              </button>
-            </div>
-
-            <div
-              v-if="!pullLoading && !pullError && remoteModels.length"
-              class="flex shrink-0 items-center gap-2 border-t border-hairline px-4 py-3 sm:px-6"
-            >
-              <div class="relative min-w-0 flex-1">
-                <Search
-                  :size="13"
-                  :stroke-width="2.2"
-                  class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400"
-                />
-                <input
-                  ref="pullSearchEl"
-                  v-model="pullQuery"
-                  type="text"
-                  spellcheck="false"
-                  autocomplete="off"
-                  placeholder="搜索模型 ID 或名称"
-                  class="h-11 w-full rounded-lg border border-slate-200 bg-white pl-8 pr-8 text-[12.5px] text-slate-800 outline-none transition duration-150 focus:border-brand-400 focus:ring-4 focus:ring-brand-300/25 sm:h-9"
-                />
-                <button
-                  v-if="pullQuery"
-                  type="button"
-                  class="absolute right-1.5 top-1/2 grid h-6 w-6 -translate-y-1/2 place-items-center rounded-md text-slate-400 transition-colors hover:bg-panel hover:text-slate-600"
-                  aria-label="清除搜索"
-                  @click="pullQuery = ''"
-                >
-                  <X :size="12" :stroke-width="2.4" />
-                </button>
-              </div>
-
-              <button
-                type="button"
-                class="press h-11 shrink-0 rounded-lg px-3 text-[12px] text-slate-500 hover:bg-panel hover:text-slate-700 disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-slate-500 sm:h-9 sm:px-2.5"
-                :disabled="pullSelectable.length === 0"
-                @click="toggleSelectAll"
-              >
-                {{ allSelectableSelected ? '取消全选' : '全选' }}
-              </button>
-            </div>
-
-            <div class="relative min-h-0">
-              <div
-                v-if="pullLoading"
-                class="border-t border-hairline px-4 py-10 text-center text-[12.5px] text-slate-400 sm:px-6 sm:py-14"
-              >
-                正在读取模型列表…
-              </div>
-
-              <div
-                v-else-if="pullError"
-                class="border-t border-hairline px-4 py-10 text-center text-[12.5px] leading-relaxed text-red-600 sm:px-6 sm:py-12"
-              >
-                {{ pullError }}
-              </div>
-
-              <div
-                v-else-if="remoteModels.length === 0"
-                class="border-t border-hairline px-4 py-10 text-center text-[12.5px] text-slate-400 sm:px-6 sm:py-14"
-              >
-                没有可导入的模型
-              </div>
-
-              <div
-                v-else
-                ref="pullListEl"
-                class="scroll-thin overflow-y-auto border-t border-hairline"
-                :style="pullListHeight ? { height: `${pullListHeight}px` } : undefined"
-              >
-                <div
-                  v-if="filteredRemote.length === 0"
-                  class="flex h-full items-center justify-center px-4 text-center text-[12.5px] leading-relaxed text-slate-400 sm:px-6"
-                >
-                  没有匹配「{{ pullQuery.trim() }}」的模型
-                </div>
-
-                <template v-else>
-                  <button
-                    v-for="remote in filteredRemote"
-                    :key="remote.id"
-                    type="button"
-                    class="remote-row flex w-full items-center gap-3 border-b border-hairline px-4 py-3 text-left last:border-b-0 sm:px-6 sm:py-2.5"
-                    :class="isAdded(remote.id) ? 'cursor-default' : 'hover:bg-panel/60'"
-                    :disabled="isAdded(remote.id)"
-                    @click="toggleRemote(remote.id)"
-                  >
-                    <span
-                      v-if="isAdded(remote.id)"
-                      class="grid h-4 w-4 shrink-0 place-items-center text-slate-300"
-                    >
-                      <Check :size="12" :stroke-width="2.6" />
-                    </span>
-                    <span
-                      v-else
-                      class="grid h-4 w-4 shrink-0 place-items-center rounded-[5px] border transition-colors duration-100"
-                      :class="
-                        pullSelected.includes(remote.id)
-                          ? 'border-brand-400 bg-brand-300 text-white'
-                          : 'border-slate-300 bg-white'
-                      "
-                    >
-                      <Check v-if="pullSelected.includes(remote.id)" :size="10" :stroke-width="3" />
-                    </span>
-
-                    <span
-                      class="min-w-0 flex-1 truncate font-mono text-[12px]"
-                      :class="isAdded(remote.id) ? 'text-slate-400' : 'text-slate-700'"
-                    >
-                      {{ remote.id }}
-                    </span>
-
-                    <span
-                      v-if="remote.displayName && remote.displayName !== remote.id"
-                      class="hidden shrink-0 truncate text-[11px] text-slate-400 sm:block sm:max-w-35"
-                    >
-                      {{ remote.displayName }}
-                    </span>
-
-                    <span v-if="isAdded(remote.id)" class="shrink-0 text-[10.5px] text-slate-400">
-                      已添加
-                    </span>
-                  </button>
-                </template>
-              </div>
-            </div>
-
-            <div
-              class="pb-safe flex flex-wrap shrink-0 items-center justify-between gap-2 border-t border-hairline px-4 py-3 sm:px-6 sm:py-4"
-            >
-              <p class="text-[11px] text-slate-400">
-                已选择 {{ pullSelected.length }} 个
-                <span v-if="pullQuery.trim()" class="text-slate-300">
-                  / 筛选出 {{ filteredRemote.length }} 个
-                </span>
+                从 {{ draft.name.trim() || '提供商' }} 拉取模型
+              </h2>
+              <p v-if="pullHasResults" class="mt-1 text-[11px] text-slate-400">
+                共 {{ remoteModels.length }} 个，已添加 {{ addedRemoteCount }} 个
               </p>
-              <div class="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  class="press rounded-lg px-3.5 py-2.5 text-[12px] text-slate-500 hover:bg-panel hover:text-slate-700 sm:py-2"
-                  @click="pullOpen = false"
-                >
-                  取消
-                </button>
-                <button
-                  type="button"
-                  class="press rounded-lg bg-brand-300 px-4 py-2.5 text-[12px] font-medium text-brand-800 hover:bg-brand-400 hover:text-white disabled:cursor-default disabled:opacity-40 disabled:hover:bg-brand-300 disabled:hover:text-brand-800 sm:py-2"
-                  :disabled="pullSelected.length === 0"
-                  @click="importSelected"
-                >
-                  导入
-                </button>
-              </div>
             </div>
+            <button
+              type="button"
+              class="grid h-8 w-8 shrink-0 place-items-center rounded-lg text-slate-400 transition-colors hover:bg-panel hover:text-slate-600"
+              aria-label="关闭"
+              @click="closePull"
+            >
+              <X :size="15" :stroke-width="2.2" aria-hidden="true" />
+            </button>
           </div>
+
+          <div
+            v-if="pullHasResults"
+            class="flex items-center gap-2 border-t border-hairline px-4 py-3 sm:px-6"
+          >
+            <div class="relative min-w-0 flex-1">
+              <Search
+                :size="13"
+                :stroke-width="2.2"
+                class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400"
+              />
+              <input
+                ref="pullSearchEl"
+                v-model="pullQuery"
+                type="text"
+                spellcheck="false"
+                autocomplete="off"
+                aria-label="搜索模型 ID 或名称"
+                placeholder="搜索模型 ID 或名称"
+                class="h-11 w-full rounded-lg border border-slate-200 bg-white pl-8 pr-8 text-[12.5px] text-slate-800 outline-none transition duration-150 focus:border-brand-400 focus:ring-4 focus:ring-brand-300/25 sm:h-9"
+              />
+              <button
+                v-if="pullQuery"
+                type="button"
+                class="absolute right-1.5 top-1/2 grid h-6 w-6 -translate-y-1/2 place-items-center rounded-md text-slate-400 transition-colors hover:bg-panel hover:text-slate-600"
+                aria-label="清除搜索"
+                @click="pullQuery = ''"
+              >
+                <X :size="12" :stroke-width="2.4" />
+              </button>
+            </div>
+
+            <button
+              type="button"
+              class="press h-11 shrink-0 rounded-lg px-3 text-[12px] text-slate-500 hover:bg-panel hover:text-slate-700 disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-slate-500 sm:h-9 sm:px-2.5"
+              :disabled="pullSelectable.length === 0"
+              @click="toggleSelectAll"
+            >
+              {{ allSelectableSelected ? '取消全选' : '全选' }}
+            </button>
+          </div>
+        </header>
+      </template>
+
+      <div
+        v-if="!pullHasResults"
+        class="grid min-h-24 place-items-center border-t border-hairline px-4 py-5 text-center text-[13px] leading-relaxed text-slate-500 sm:px-6"
+      >
+        <p v-if="pullLoading" role="status">正在读取模型列表…</p>
+        <p v-else-if="pullError" class="break-words text-red-600" role="alert">{{ pullError }}</p>
+        <p v-else>没有可导入的模型</p>
+      </div>
+
+      <div v-else class="model-pull-list border-t border-hairline">
+        <p
+          v-if="filteredRemote.length === 0"
+          class="px-4 py-2 text-center text-[12.5px] leading-relaxed text-slate-400 sm:px-6"
+        >
+          没有匹配的模型
+        </p>
+        <div v-else ref="pullListEl">
+          <button
+            v-for="remote in filteredRemote"
+            :key="remote.id"
+            type="button"
+            class="remote-row flex w-full items-center gap-3 border-b border-hairline px-4 py-3 text-left last:border-b-0 sm:px-6 sm:py-2.5"
+            :class="isAdded(remote.id) ? 'cursor-default' : 'hover:bg-panel/60'"
+            :disabled="isAdded(remote.id)"
+            @click="toggleRemote(remote.id)"
+          >
+            <span
+              v-if="isAdded(remote.id)"
+              class="grid h-4 w-4 shrink-0 place-items-center text-slate-300"
+            >
+              <Check :size="12" :stroke-width="2.6" />
+            </span>
+            <span
+              v-else
+              class="grid h-4 w-4 shrink-0 place-items-center rounded-[5px] border transition-colors duration-100"
+              :class="
+                pullSelected.includes(remote.id)
+                  ? 'border-brand-400 bg-brand-300 text-white'
+                  : 'border-slate-300 bg-white'
+              "
+            >
+              <Check v-if="pullSelected.includes(remote.id)" :size="10" :stroke-width="3" />
+            </span>
+
+            <span
+              class="min-w-0 flex-1 truncate font-mono text-[12px]"
+              :class="isAdded(remote.id) ? 'text-slate-400' : 'text-slate-700'"
+            >
+              {{ remote.id }}
+            </span>
+
+            <span
+              v-if="remote.displayName && remote.displayName !== remote.id"
+              class="hidden shrink-0 truncate text-[11px] text-slate-400 sm:block sm:max-w-35"
+            >
+              {{ remote.displayName }}
+            </span>
+
+            <span v-if="isAdded(remote.id)" class="shrink-0 text-[10.5px] text-slate-400">
+              已添加
+            </span>
+          </button>
         </div>
-      </Transition>
-    </Teleport>
+      </div>
+
+      <template #footer>
+        <footer
+          class="pb-safe flex shrink-0 items-center justify-between gap-2 border-t border-hairline px-4 py-3 sm:px-6 sm:py-4"
+        >
+          <p class="min-w-0 truncate text-[11px] text-slate-400">
+            已选择 {{ pullSelected.length }} 个
+            <span v-if="pullQuery.trim()" class="text-slate-400">
+              ，筛选出 {{ filteredRemote.length }} 个
+            </span>
+          </p>
+          <div class="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              class="press rounded-lg px-3.5 py-2.5 text-[12px] text-slate-500 hover:bg-panel hover:text-slate-700 sm:py-2"
+              @click="closePull"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              class="press rounded-lg bg-brand-300 px-4 py-2.5 text-[12px] font-medium text-brand-800 hover:bg-brand-400 hover:text-white disabled:cursor-default disabled:opacity-40 disabled:hover:bg-brand-300 disabled:hover:text-brand-800 sm:py-2"
+              :disabled="pullSelected.length === 0"
+              @click="importSelected"
+            >
+              导入
+            </button>
+          </div>
+        </footer>
+      </template>
+    </AdaptiveDialog>
 
     <ConfirmDialog
       :open="!!confirmState"
@@ -1532,3 +1547,19 @@ onBeforeUnmount(() => {
     />
   </div>
 </template>
+
+<style scoped>
+:global(.model-pull-results .adaptive-dialog-scroll) {
+  height: min(var(--pull-list-height, 9999px), 420px, 45dvh);
+}
+
+.model-pull-list {
+  display: flex;
+  min-height: 100%;
+  flex-direction: column;
+}
+
+.model-pull-list > p {
+  margin-block: auto;
+}
+</style>
