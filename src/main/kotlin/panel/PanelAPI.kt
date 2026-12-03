@@ -2,6 +2,7 @@ package cn.jason31416.panel
 
 import cn.jason31416.NeoagentRuntime
 import cn.jason31416.NeoagentRuntime.generateSecret
+import cn.jason31416.agent.Agent
 import cn.jason31416.channel.Channel
 import cn.jason31416.channel.ChannelConflictException
 import cn.jason31416.channel.ChannelHandler
@@ -127,7 +128,7 @@ fun Routing.apiRoutes() {
                     "version" to NeoagentRuntime.version,
                     "statistics" to mapOf(
                         "running" to System.currentTimeMillis() - NeoagentRuntime.launchTime,
-                        "agents" to 1, // todo: How many active agents are running
+                        "agents" to Agent.agents.size,
                         "channels" to Channel.channels.count { it.isConnected },
                         "dailyTokenUsage" to mapOf<Long, Int>(tmpToday-5 to 100000, tmpToday-4 to 10000, tmpToday-3 to 4013232, tmpToday-2 to 5421399, tmpToday-1 to 823102, tmpToday to 4492137), // todo: bar graph/line graph of token usage
                         "dailyMessagesHandled" to mapOf<Long, Int>(tmpToday-5 to 1, tmpToday-4 to 1, tmpToday-3 to 4, tmpToday-2 to 5, tmpToday-1 to 1, tmpToday to 4), // todo: bar graph/line graph of number of messages handled each day
@@ -152,6 +153,7 @@ fun Routing.apiRoutes() {
      */
 
         modelRoutes()
+        agentRoutes()
 
         fun errorBody(message: String): JsonObject = buildJsonObject { put("error", message) }
 

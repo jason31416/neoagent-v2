@@ -65,7 +65,17 @@ sealed interface Message {
             if(attributes!=null) {
                 attrSection = " "+attributes.entries.joinToString(" ") { it.key + "=" + it.value}
             }
-            return ContentBlock(ContentType.TEXT, "<"+type+attrSection+">"+content+"</"+type+">")
+            return ContentBlock(ContentType.TEXT, "<$type$attrSection>$content</$type>\n")
+        }
+    }
+
+    // to save token for short reminders. Preferred content in one line.
+    class SimpleTextMessage(
+        val content: String, // the content
+        val type: String, // The "somename"
+    ): Message {
+        override fun packToContextBlock(): ContentBlock {
+            return ContentBlock(ContentType.TEXT, "[$type: $content]\n")
         }
     }
 
@@ -83,6 +93,12 @@ enum class Phase {
     MODEL,
     TOOL
 }
+
+data class ModelRoute(
+    val model: () -> Model?,
+    val effort: String? = null,
+)
+
 val defaultCompactPrompt: String = """
         You are now acting as a compaction engine for neoagent, an AI assistant. Condense the conversation ABOVE into a structured checkpoint that lets another model resume the work with no loss of essential context. This assistant completes real-world tasks with tools (searching, reading, extracting, computing, sending, writing)
 
@@ -143,13 +159,18 @@ class AgentLoop(
     private val tools: () -> Map<String, Tool> = {hashMapOf()},
     private val maxTurns: Int = 96,
     private val coroutineScope: CoroutineScope,
-    private val compactPrompt: String = defaultCompactPrompt
+    private val compactPrompt: String = defaultCompactPrompt,
+    private val modelRoutes: (() -> List<ModelRoute>)? = null,
 ) {
     public var effort: String? = null
     public var currentSessionID: String = UUID.randomUUID().toString();
     private var lastContextUsage: Int? = null;
     private val inbox = Channel<Message>(Channel.UNLIMITED);
     private var queuedMessages = ConcurrentLinkedQueue<Message>()
+
+    private fun activeRoutes(): List<ModelRoute> =
+        modelRoutes?.invoke()?.takeIf { it.isNotEmpty() }
+            ?: listOf(ModelRoute({ runCatching { model() }.getOrNull() }, effort))
 
     fun queueMessage(msg: Message) = queuedMessages.add(msg)
 
@@ -196,14 +217,24 @@ class AgentLoop(
         toCompact.add(
             ContextEntry(Role.USER, mutableListOf(ContentBlock(ContentType.TEXT, compactPrompt)))
         )
-        val ret = model().request(
-            toCompact,
-            listOf(),
-            effort,
-            currentSessionID,
-        )
-            .filterIsInstance<ModelEvent.Completed>()
-            .firstOrNull() ?: error("no Completed")
+        val routes = activeRoutes()
+        var lastCompleted: ModelEvent.Completed? = null
+        for ((index, route) in routes.withIndex()) {
+            val m = runCatching { route.model() }.getOrNull() ?: continue
+            val completed = m.request(
+                toCompact,
+                listOf(),
+                route.effort,
+                currentSessionID,
+            )
+                .filterIsInstance<ModelEvent.Completed>()
+                .firstOrNull() ?: continue
+            lastCompleted = completed
+            if (completed.finishReason != FinishReason.UNKNOWN_ERROR || index == routes.lastIndex) {
+                break
+            }
+        }
+        val ret = lastCompleted ?: error("no Completed")
 
         ret.exception?.let {
             throw it
@@ -251,7 +282,7 @@ class AgentLoop(
         if(context.getLastContext()?.role != Role.USER){
             context.addEntry(ContextEntry(Role.USER, arrayListOf(msg.packToContextBlock())))
         }else{
-            context.getLastContext()!!.content.add(msg.packToContextBlock())
+            context.appendToLast(msg.packToContextBlock())
         }
     }
 
@@ -259,6 +290,8 @@ class AgentLoop(
     private var phase = Phase.IDLE
 
     fun isRunning(): Boolean = phase!=Phase.IDLE
+
+    fun currentPhase(): Phase = phase
 
     /**
      * The core lifetime worker of the agent
@@ -275,8 +308,8 @@ class AgentLoop(
                         if(msg.getOrNull()==null) break
 
                         while (true) {
-                            val msg = queuedMessages.poll() ?: break
-                            appendMessage(msg)
+                            val msgtmp = queuedMessages.poll() ?: break
+                            appendMessage(msgtmp)
                         }
 
                         appendMessage(msg.getOrThrow())
@@ -297,8 +330,9 @@ class AgentLoop(
                             continue
                         }
 
-                        val m = model()
-                        if(lastContextUsage!=null && lastContextUsage!!>m.capabilities.contextLength * 0.9){
+                        val routes = activeRoutes()
+                        val primaryModel = routes.firstNotNullOfOrNull { runCatching { it.model() }.getOrNull() }
+                        if(primaryModel!=null && lastContextUsage!=null && lastContextUsage!!>primaryModel.capabilities.contextLength * 0.9){
                             compactSession()
                         }
 
@@ -308,29 +342,52 @@ class AgentLoop(
 
                         val request = async {
                             val prompt = context.getActiveContext()
-                            m.request(prompt, tools().values.map { it.meta }, effort, currentSessionID)
-                                .onEach { e ->
-                                    if (e is ModelEvent.TextDelta){
-                                        if(e.textDelta!=null) {
-                                            _events.tryEmit(
-                                                AgentEvent.AssistantDelta(
-                                                    e.textDelta
+                            val toolDefs = tools().values.map { it.meta }
+                            var lastReply: ModelEvent.Completed? = null
+                            for ((index, route) in routes.withIndex()) {
+                                val m = runCatching { route.model() }.getOrNull()
+                                if (m == null) {
+                                    if (index == routes.lastIndex && lastReply == null) {
+                                        lastReply = ModelEvent.Completed(
+                                            ContextEntry(Role.ASSISTANT, mutableListOf()),
+                                            FinishReason.UNKNOWN_ERROR,
+                                            IllegalStateException("Configured model is not available"),
+                                        )
+                                    }
+                                    continue
+                                }
+                                var emittedDelta = false
+                                val reply = m.request(prompt, toolDefs, route.effort, currentSessionID)
+                                    .onEach { e ->
+                                        if (e is ModelEvent.TextDelta){
+                                            if(e.textDelta!=null) {
+                                                emittedDelta = true
+                                                _events.tryEmit(
+                                                    AgentEvent.AssistantDelta(
+                                                        e.textDelta
+                                                    )
                                                 )
-                                            )
-                                            currentOutput.append(e.textDelta)
-                                        }
-                                        if(e.reasoningDelta!=null) {
-                                            _events.tryEmit(
-                                                AgentEvent.ReasoningDelta(
-                                                    e.reasoningDelta
+                                                currentOutput.append(e.textDelta)
+                                            }
+                                            if(e.reasoningDelta!=null) {
+                                                emittedDelta = true
+                                                _events.tryEmit(
+                                                    AgentEvent.ReasoningDelta(
+                                                        e.reasoningDelta
+                                                    )
                                                 )
-                                            )
-                                            currentReasoning.append(e.reasoningDelta)
+                                                currentReasoning.append(e.reasoningDelta)
+                                            }
                                         }
                                     }
+                                    .filterIsInstance<ModelEvent.Completed>()
+                                    .firstOrNull() ?: error("no Completed")
+                                lastReply = reply
+                                if (reply.finishReason != FinishReason.UNKNOWN_ERROR || emittedDelta || index == routes.lastIndex) {
+                                    break
                                 }
-                                .filterIsInstance<ModelEvent.Completed>()
-                                .firstOrNull() ?: error("no Completed")
+                            }
+                            lastReply ?: error("no Completed")
                         }
 
                         select {

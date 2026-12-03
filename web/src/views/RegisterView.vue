@@ -99,7 +99,9 @@ async function submit() {
         :disabled="submitting"
       />
 
-      <label for="confirm" class="mt-5 block text-[13px] font-medium text-slate-600">确认密码</label>
+      <label for="confirm" class="mt-5 block text-[13px] font-medium text-slate-600"
+        >确认密码</label
+      >
       <input
         id="confirm"
         v-model="confirm"
@@ -128,7 +130,7 @@ async function submit() {
       <button
         v-ripple
         type="submit"
-        class="group mt-6 flex w-full items-center justify-center gap-2 rounded-xl bg-brand-300 px-4 py-3 text-sm font-medium text-brand-800 transition duration-150 hover:bg-brand-400 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-60"
+        class="group mt-6 flex w-full items-center justify-center gap-2 rounded-xl bg-brand-300 px-4 py-3 text-sm font-medium text-brand-800 transition duration-150 hover:bg-brand-350 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-60"
         :disabled="submitting"
       >
         <Loader2 v-if="submitting" :size="16" class="animate-spin" />

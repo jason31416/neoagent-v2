@@ -1,6 +1,7 @@
 package cn.jason31416
 
 import cn.jason31416.agent.Agent
+import cn.jason31416.agent.AgentTools
 import cn.jason31416.channel.Channel
 import cn.jason31416.channel.ChannelHandler
 import cn.jason31416.channel.onebot.OneBotV11Handler
@@ -11,6 +12,7 @@ import cn.jason31416.providers.ModelProviderManager
 fun main(){
     DatabaseHandler.init()
     ModelProviderManager.reload()
+    AgentTools.registerAll()
     Agent.loadAgents()
     ChannelHandler.registerChannelHandler(
         id = "onebot-v11",

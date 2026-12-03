@@ -858,7 +858,7 @@ onBeforeUnmount(() => {
       <div class="flex flex-wrap items-center gap-2">
         <button
           type="button"
-          class="press flex h-10 items-center gap-1.5 rounded-xl px-4 text-[13px] text-slate-600 hover:bg-panel disabled:cursor-default disabled:opacity-50"
+          class="press flex h-10 items-center gap-1.5 rounded-xl px-4 text-[13px] text-slate-600 hover:bg-panel hover:shadow-[0_1px_2px_rgba(15,23,42,0.05)] disabled:cursor-default disabled:opacity-50 disabled:hover:bg-transparent disabled:hover:shadow-none"
           :disabled="loading || reloading || saving || testing || pullLoading"
           @click="reloadFromFile"
         >
@@ -868,7 +868,7 @@ onBeforeUnmount(() => {
         </button>
         <button
           type="button"
-          class="press flex h-10 shrink-0 items-center gap-1.5 rounded-xl bg-brand-300 px-4 text-[13px] font-medium text-brand-800 hover:bg-brand-400 hover:text-white disabled:cursor-default disabled:opacity-50 disabled:hover:bg-brand-300 disabled:hover:text-brand-800"
+          class="press flex h-10 shrink-0 items-center gap-1.5 rounded-xl bg-brand-300 px-4 text-[13px] font-medium text-brand-800 hover:bg-brand-350 disabled:cursor-default disabled:opacity-50 disabled:hover:bg-brand-300 disabled:hover:text-brand-800"
           :disabled="loading || reloading || busy"
           @click="startNew"
         >
@@ -1026,7 +1026,7 @@ onBeforeUnmount(() => {
 
                 <button
                   type="button"
-                  class="press flex h-10 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-lg bg-brand-300 px-4 text-[12.5px] font-medium text-brand-800 hover:bg-brand-400 hover:text-white disabled:cursor-default disabled:opacity-40 disabled:hover:bg-brand-300 disabled:hover:text-brand-800 sm:h-9 sm:min-w-[88px] sm:flex-none"
+                  class="press flex h-10 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-lg bg-brand-300 px-4 text-[12.5px] font-medium text-brand-800 hover:bg-brand-350 disabled:cursor-default disabled:opacity-40 disabled:hover:bg-brand-300 disabled:hover:text-brand-800 sm:h-9 sm:min-w-[88px] sm:flex-none"
                   :disabled="!dirty || saving"
                   @click="save"
                 >
@@ -1350,7 +1350,7 @@ onBeforeUnmount(() => {
       <p class="text-[13px] text-slate-500">还没有配置任何提供商</p>
       <button
         type="button"
-        class="press mt-4 flex h-9 items-center gap-1.5 rounded-lg bg-brand-300 px-4 text-[12.5px] font-medium text-brand-800 hover:bg-brand-400 hover:text-white"
+        class="press mt-4 flex h-9 items-center gap-1.5 rounded-lg bg-brand-300 px-4 text-[12.5px] font-medium text-brand-800 hover:bg-brand-350"
         @click="startNew"
       >
         <Plus :size="14" :stroke-width="2.4" />
@@ -1525,7 +1525,7 @@ onBeforeUnmount(() => {
             </button>
             <button
               type="button"
-              class="press rounded-lg bg-brand-300 px-4 py-2.5 text-[12px] font-medium text-brand-800 hover:bg-brand-400 hover:text-white disabled:cursor-default disabled:opacity-40 disabled:hover:bg-brand-300 disabled:hover:text-brand-800 sm:py-2"
+              class="press rounded-lg bg-brand-300 px-4 py-2.5 text-[12px] font-medium text-brand-800 hover:bg-brand-350 disabled:cursor-default disabled:opacity-40 disabled:hover:bg-brand-300 disabled:hover:text-brand-800 sm:py-2"
               :disabled="pullSelected.length === 0"
               @click="importSelected"
             >

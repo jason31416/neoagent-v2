@@ -10,6 +10,7 @@
   --color-brand-100: #e3eefb;
   --color-brand-200: #c9dff5;
   --color-brand-300: #93c5fd;
+  --color-brand-350: #7fb5f2;
   --color-brand-400: #6ba6e8;
   --color-brand-500: #4e7aab;
   --color-brand-600: #446c99;
@@ -77,6 +78,13 @@
     font-family: var(--font-sans);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+  }
+
+  button:focus-visible,
+  [role='button']:focus-visible,
+  a:focus-visible {
+    outline: 2px solid var(--color-brand-400);
+    outline-offset: 2px;
   }
 
   ::selection {
@@ -198,11 +206,26 @@
     transform 90ms ease,
     background-color 150ms ease,
     color 150ms ease,
+    border-color 150ms ease,
+    box-shadow 150ms ease,
     opacity 150ms ease;
 }
 
 .press:active {
   transform: scale(0.98);
+}
+
+/* 侧栏项按下时按点击位置轻微倾斜，点击的那一边往里陷。 */
+.press-tilt {
+  transform-origin: var(--press-origin, center);
+  transition:
+    transform 120ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 150ms ease,
+    color 150ms ease;
+}
+
+.press-tilt:active {
+  transform: perspective(450px) rotateY(var(--press-tilt, 0deg)) scale(0.98);
 }
 
 /* 下拉菜单：从触发按钮下方轻轻落下。 */

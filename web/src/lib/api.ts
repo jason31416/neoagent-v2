@@ -3,7 +3,11 @@ import { currentToken, signOut } from './auth'
 export class ApiError extends Error {
   readonly status: number
 
-  constructor(status: number, message: string, readonly fields: Record<string, string> = {}) {
+  constructor(
+    status: number,
+    message: string,
+    readonly fields: Record<string, string> = {},
+  ) {
     super(message)
     this.name = 'ApiError'
     this.status = status
@@ -140,6 +144,67 @@ export interface ChannelConfig {
   groups: SchemaGroup[]
 }
 
+export type AgentHandleMode = 'ALWAYS' | 'MENTION'
+
+export type AgentPhase = 'IDLE' | 'MODEL' | 'TOOL'
+
+export interface AgentModelSpec {
+  model: string
+  reasoningEffort?: string | null
+}
+
+export interface AgentInterfaceConfig {
+  handleMode: AgentHandleMode
+}
+
+export interface AgentConfig {
+  id: string
+  phase: AgentPhase
+  model: AgentModelSpec
+  fallbackModels: AgentModelSpec[]
+  boundInterfaces: Record<string, AgentInterfaceConfig>
+  identity: string
+  allowedTools: string[]
+}
+
+export interface AgentInput {
+  id?: string
+  model: AgentModelSpec
+  fallbackModels: AgentModelSpec[]
+  boundInterfaces: Record<string, AgentInterfaceConfig>
+  identity: string
+  allowedTools: string[]
+}
+
+export interface ToolParameterInfo {
+  name: string
+  type: string
+  description: string
+  required: boolean
+}
+
+export interface ToolInfo {
+  name: string
+  description: string
+  parameters: ToolParameterInfo[]
+}
+
+export interface RecentChatInfo {
+  interfaceId: string
+  chat: string
+  lastSender: string
+  lastMessage: string
+  timestamp: number
+  name?: string | null
+}
+
+export interface AgentsPayload {
+  agents: AgentConfig[]
+  tools: ToolInfo[]
+  recentChats: RecentChatInfo[]
+  baseSystemPrompt: string
+}
+
 interface RequestOptions {
   method?: string
   body?: unknown
@@ -207,7 +272,9 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
       if (typeof parsed.error === 'string' && parsed.error) message = parsed.error
       if (parsed.fields && typeof parsed.fields === 'object' && !Array.isArray(parsed.fields)) {
         fields = Object.fromEntries(
-          Object.entries(parsed.fields).filter((entry): entry is [string, string] => typeof entry[1] === 'string'),
+          Object.entries(parsed.fields).filter(
+            (entry): entry is [string, string] => typeof entry[1] === 'string',
+          ),
         )
       }
     } catch {
@@ -280,4 +347,22 @@ export const api = {
 
   saveSettings: (values: Record<string, unknown>) =>
     request<{ groups: SchemaGroup[] }>('/api/settings', { method: 'POST', body: { values } }),
+
+  agents: () => request<AgentsPayload>('/api/agents'),
+
+  reloadAgents: () => request<AgentsPayload>('/api/agents/reload', { method: 'POST' }),
+
+  createAgent: (body: AgentInput) =>
+    request<{ agent: AgentConfig }>('/api/agents', { method: 'POST', body }),
+
+  updateAgent: (id: string, body: AgentInput) =>
+    request<{ agent: AgentConfig }>(`/api/agents/${encodeURIComponent(id)}`, {
+      method: 'POST',
+      body,
+    }),
+
+  deleteAgent: (id: string) =>
+    request<{ success: boolean }>(`/api/agents/${encodeURIComponent(id)}/delete`, {
+      method: 'POST',
+    }),
 }

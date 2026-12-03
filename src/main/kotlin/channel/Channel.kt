@@ -12,6 +12,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import org.jetbrains.exposed.sql.Table
 import org.jetbrains.exposed.sql.insert
+import org.jetbrains.exposed.sql.selectAll
 import org.jetbrains.exposed.sql.transactions.transaction
 import java.io.File
 import java.io.IOException
@@ -128,6 +129,16 @@ interface IMChat: AgentInterface {
     }
 
     override fun getInterfaceID(): String = "chat-"+getKey()
+
+    fun fetchMessageContentFromId(id: String): String? {
+        val row = transaction(db) {
+            IMMessagesTable.selectAll().where {
+                IMMessagesTable.id eq id
+            }.firstOrNull()
+        }
+        if(row == null) return null
+        return "${row.get(IMMessagesTable.user)}: ${row.get(IMMessagesTable.message)}"
+    }
 
     // Must implement functions
     suspend fun _sendMessage(message: IMMessageContent, replyTo: String?=null): IMMessage
@@ -264,6 +275,7 @@ class Channel(private val channelHandler: ChannelHandler): AgentInterface {
     fun getSelfUser(): IMUser = channelHandler.getSelfUser()
     fun getUserFromId(id: String) = channelHandler.getUserFromId(id)
     fun getChatFromId(id: String): IMChat? = channelHandler.getChatFromId(id)
+    suspend fun getChatName(chatId: String): String? = channelHandler.getChatName(chatId)
 
     fun receiveMessage(message: IMMessage){
         if(message.sender.hasPermission("blacklisted")) return
@@ -357,6 +369,7 @@ interface ChannelHandler {
     fun setChannel(channel: Channel)
 
     fun getChatFromId(id: String): IMChat?
+    suspend fun getChatName(chatId: String): String? = null
     fun getUserFromId(id: String): IMUser?
     fun getSelfUser(): IMUser
 }

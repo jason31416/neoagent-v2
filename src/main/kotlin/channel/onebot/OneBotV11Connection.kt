@@ -102,7 +102,7 @@ internal class OneBotV11Connection(
                         is WebSocketHandshakeException -> "WebSocket handshake rejected (HTTP ${e.response.statusCode()})"
                         else -> "WebSocket connection failed (${e.javaClass.simpleName})"
                     }
-                    log("$detail; reconnecting")
+//                    log("$detail; reconnecting")
                 } finally {
                     current.close(ConnectionFailure("OneBot connection ended"))
                     synchronized(lifecycleLock) {

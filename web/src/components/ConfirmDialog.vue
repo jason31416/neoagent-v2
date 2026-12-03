@@ -43,7 +43,7 @@ defineEmits<{
               :class="
                 danger
                   ? 'bg-red-500 text-white hover:bg-red-600'
-                  : 'bg-brand-300 text-brand-800 hover:bg-brand-400 hover:text-white'
+                  : 'bg-brand-300 text-brand-800 hover:bg-brand-350'
               "
               @click="$emit('confirm')"
             >

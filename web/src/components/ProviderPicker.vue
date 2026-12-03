@@ -103,7 +103,9 @@ defineExpose({ open, close })
     <template #header>
       <header class="shrink-0 border-b border-slate-100 px-4 sm:px-5">
         <div class="flex min-h-15 items-center gap-2">
-          <h2 id="provider-picker-title" class="min-w-0 flex-1 text-base font-semibold">添加提供商</h2>
+          <h2 id="provider-picker-title" class="min-w-0 flex-1 text-base font-semibold">
+            添加提供商
+          </h2>
           <button
             type="button"
             aria-label="关闭"
@@ -115,7 +117,11 @@ defineExpose({ open, close })
           </button>
         </div>
         <div class="relative mb-3">
-          <Search :size="16" class="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-slate-400" aria-hidden="true" />
+          <Search
+            :size="16"
+            class="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-slate-400"
+            aria-hidden="true"
+          />
           <input
             ref="searchEl"
             v-model="query"
@@ -139,7 +145,12 @@ defineExpose({ open, close })
             @click="emit('select', preset)"
           >
             <span class="grid h-5 w-5 shrink-0 place-items-center" aria-hidden="true">
-              <img v-if="preset.icon" :src="preset.icon" alt="" class="h-full w-full object-contain" />
+              <img
+                v-if="preset.icon"
+                :src="preset.icon"
+                alt=""
+                class="h-full w-full object-contain"
+              />
               <Server v-else :size="17" class="text-brand-600" />
             </span>
             <span class="min-w-0 flex-1 wrap-anywhere">{{ preset.name }}</span>
@@ -151,11 +162,21 @@ defineExpose({ open, close })
     </div>
 
     <template #footer>
-      <footer class="flex shrink-0 flex-wrap justify-end gap-2 border-t border-slate-100 px-4 py-3 sm:px-5">
-        <button type="button" class="press h-10 rounded-lg px-3 text-sm text-slate-600 hover:bg-panel" @click="close">
+      <footer
+        class="flex shrink-0 flex-wrap justify-end gap-2 border-t border-slate-100 px-4 py-3 sm:px-5"
+      >
+        <button
+          type="button"
+          class="press h-10 rounded-lg px-3 text-sm text-slate-600 hover:bg-panel"
+          @click="close"
+        >
           取消
         </button>
-        <button type="button" class="press inline-flex min-h-10 items-center gap-1.5 rounded-lg bg-brand-300 px-3 text-sm font-medium text-brand-800 hover:bg-brand-200" @click="emit('select', null)">
+        <button
+          type="button"
+          class="press inline-flex min-h-10 items-center gap-1.5 rounded-lg bg-brand-300 px-3 text-sm font-medium text-brand-800 hover:bg-brand-350"
+          @click="emit('select', null)"
+        >
           <Plus :size="16" aria-hidden="true" />
           自定义提供商
         </button>

@@ -9,6 +9,7 @@ interface Context {
     fun getActiveContext(): List<ContextEntry>
     fun getLastContext(): ContextEntry?
     fun addEntry(entry: ContextEntry)
+    fun appendToLast(block: ContentBlock)
     fun advanceHead()
 }
 
@@ -24,6 +25,10 @@ class MemoryContext(
 
     override fun getLastContext(): ContextEntry? {
         return messageContext.lastOrNull()
+    }
+
+    override fun appendToLast(block: ContentBlock) {
+        messageContext.lastOrNull()?.content?.add(block)
     }
 
     override fun addEntry(entry: ContextEntry) {

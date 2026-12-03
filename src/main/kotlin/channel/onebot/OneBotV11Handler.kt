@@ -100,6 +100,24 @@ internal class OneBotV11Handler(channelId: String) : ChannelHandler {
         return Chat(kind, target)
     }
 
+    override suspend fun getChatName(chatId: String): String? {
+        val socket = connection?.takeIf { it.isConnected } ?: return null
+        val kind = chatId.substringBefore(':', "")
+        val target = chatId.substringAfter(':', "")
+        if (!isAccountId(target)) return null
+        return when (kind) {
+            "group" -> socket.call(
+                "get_group_info",
+                buildJsonObject { put("group_id", target.toLong()) },
+            ).value("group_name")
+            "private" -> socket.call(
+                "get_stranger_info",
+                buildJsonObject { put("user_id", target.toLong()) },
+            ).value("nickname")
+            else -> null
+        }?.takeIf { it.isNotBlank() }
+    }
+
     private fun onReady(info: JsonObject) {
         val id = info.value("user_id")?.takeIf(::isAccountId)
             ?: throw OneBotV11Connection.LoginException("Missing or invalid account ID in get_login_info")

@@ -23,6 +23,9 @@ import org.jetbrains.exposed.sql.selectAll
 import org.jetbrains.exposed.sql.transactions.transaction
 import org.jetbrains.exposed.sql.update
 import java.io.File
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.Calendar
 import java.util.Date
 import java.util.concurrent.ConcurrentHashMap
@@ -102,6 +105,26 @@ class AgentContext(val systemPrompt: ()->String, val agentId: String): Context {
         }
     }
 
+    override fun appendToLast(block: ContentBlock) {
+        transaction(db) {
+            val head = getContextHead()
+            val row = ContextTable.selectAll()
+                .where { (ContextTable.agent eq agentId) and (ContextTable.id greater head) }
+                .orderBy(ContextTable.id, SortOrder.DESC)
+                .firstOrNull()
+                ?: return@transaction
+
+            if (Role.valueOf(row[ContextTable.role]) != Role.USER) {
+                return@transaction
+            }
+
+            val content = Json.decodeFromString<List<ContentBlock>>(row[ContextTable.content]) + block
+            ContextTable.update({ ContextTable.id eq row[ContextTable.id] }) {
+                it[ContextTable.content] = Json.encodeToString(content)
+            }
+        }
+    }
+
     override fun advanceHead() {
         transaction(db) {
             val lastId = ContextTable.selectAll()
@@ -141,12 +164,42 @@ data class AgentInterfaceConfig(
 )
 
 @Serializable
-data class AgentConfig(
+data class AgentModelSpec(
     val model: String,
-    val boundInterfaces: Map<String, AgentInterfaceConfig>,
-    val identity: String,
-    val allowedTools: List<String>
+    val reasoningEffort: String? = null,
 )
+
+@Serializable
+data class AgentConfig(
+    val model: AgentModelSpec,
+    val fallbackModels: List<AgentModelSpec> = emptyList(),
+    val boundInterfaces: Map<String, AgentInterfaceConfig> = emptyMap(),
+    val identity: String = "",
+    val allowedTools: List<String> = emptyList(),
+)
+
+/** 旧版把 `model` 写成 "provider/model" 字符串；这里只用来读，写出去的一律是新结构。 */
+@Serializable
+private data class LegacyAgentConfig(
+    val model: String,
+    val boundInterfaces: Map<String, AgentInterfaceConfig> = emptyMap(),
+    val identity: String = "",
+    val allowedTools: List<String> = emptyList(),
+)
+
+private fun decodeAgentConfig(text: String): AgentConfig = try {
+    Yaml.default.decodeFromString(AgentConfig.serializer(), text)
+} catch (e: Exception) {
+    val legacy = runCatching {
+        Yaml.default.decodeFromString(LegacyAgentConfig.serializer(), text)
+    }.getOrNull() ?: throw e
+    AgentConfig(
+        model = AgentModelSpec(legacy.model),
+        boundInterfaces = legacy.boundInterfaces,
+        identity = legacy.identity,
+        allowedTools = legacy.allowedTools,
+    )
+}
 
 object SystemPrompt {
     var basePrompt: String
@@ -178,11 +231,62 @@ class Agent(
     }
     companion object {
         val agents = ConcurrentHashMap<String, Agent>()
+        private val validIdPattern = Regex("[A-Za-z0-9_-]+")
+
+        fun isValidId(id: String): Boolean =
+            id.isNotBlank() && id.length <= 251 && !id.equals("reload", ignoreCase = true) && validIdPattern.matches(id)
+
+        private fun configFile(id: String): File {
+            val dir = File("agents/")
+            if (!dir.exists()) dir.mkdirs()
+            return File(dir, "$id.yml")
+        }
+
+        private fun writeConfigFile(id: String, config: AgentConfig) {
+            val target = configFile(id).absoluteFile.toPath()
+            Files.createDirectories(target.parent)
+            val temp = Files.createTempFile(target.parent, "agent-$id-", ".tmp")
+            try {
+                Files.writeString(temp, Yaml.default.encodeToString(AgentConfig.serializer(), config))
+                try {
+                    Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+                } catch (_: AtomicMoveNotSupportedException) {
+                    Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING)
+                }
+            } finally {
+                Files.deleteIfExists(temp)
+            }
+        }
+
+        @Synchronized
+        fun createAgent(id: String, config: AgentConfig): Agent {
+            require(isValidId(id)) { "Invalid agent ID" }
+            val exists = agents.keys.any { it.equals(id, ignoreCase = true) } || configFile(id).exists()
+            check(!exists) { "Agent '$id' already exists" }
+            writeConfigFile(id, config)
+            return Agent(id, config)
+        }
+
+        @Synchronized
+        fun updateAgent(id: String, config: AgentConfig): Agent {
+            val agent = agents[id] ?: throw NoSuchElementException("Agent '$id' not found")
+            writeConfigFile(id, config)
+            agent.agentConfig = config
+            return agent
+        }
+
+        @Synchronized
+        fun deleteAgent(id: String) {
+            val agent = agents[id] ?: throw NoSuchElementException("Agent '$id' not found")
+            Files.deleteIfExists(configFile(id).toPath())
+            agent.deactivate()
+        }
 
         fun getListeningAgents(i: AgentInterface) = agents.values.filter {
             it.agentConfig.boundInterfaces.containsKey(i.getInterfaceID())
         }
 
+        @Synchronized
         fun loadAgents(){
             assert(agents.isEmpty())
 
@@ -194,7 +298,7 @@ class Agent(
             for(i in agentConfigDir.listFiles()!!) {
                 if(i.isFile && i.extension == "yml") {
                     val config = try {
-                        Yaml.default.decodeFromString(AgentConfig.serializer(), i.readText())
+                        decodeAgentConfig(i.readText())
                     } catch (e: Exception) {
                         System.err.println("[agent] failed to read ${i.absolutePath}: ${e.message}")
                         continue
@@ -204,6 +308,7 @@ class Agent(
             }
         }
 
+        @Synchronized
         fun reloadAgentConfigs(){
             val agentConfigDir = File("agents/")
             if (!agentConfigDir.exists()) {
@@ -213,7 +318,7 @@ class Agent(
             for(i in agentConfigDir.listFiles()!!) {
                 if(i.isFile && i.extension == "yml") {
                     val config = try {
-                        Yaml.default.decodeFromString(AgentConfig.serializer(), i.readText())
+                        decodeAgentConfig(i.readText())
                     } catch (e: Exception) {
                         agentTmp.remove(i.nameWithoutExtension)
                         System.err.println("[agent] failed to read ${i.absolutePath}: ${e.message}. Running with old config.")
@@ -237,11 +342,19 @@ class Agent(
 
     val context = AgentContext({ "${SystemPrompt.basePrompt}\n\n${agentConfig.identity}"}, id)
     val agentLoop = AgentLoop(
-        model = { ModelProviderManager.getModel(agentConfig.model)?: error("Agent $id: model '${agentConfig.model}' not found") },
+        model = { ModelProviderManager.getModel(agentConfig.model.model)?: error("Agent $id: model '${agentConfig.model.model}' not found") },
         context = context,
         coroutineScope = NeoagentRuntime.coroutineScope,
         tools = {
             ToolRegistry.tools.filter {it.key in agentConfig.allowedTools}
+        },
+        modelRoutes = {
+            (listOf(agentConfig.model) + agentConfig.fallbackModels).map { spec ->
+                ModelRoute(
+                    model = { ModelProviderManager.getModel(spec.model) },
+                    effort = spec.reasoningEffort?.takeIf { it.isNotBlank() },
+                )
+            }
         }
     )
 
@@ -261,15 +374,27 @@ class Agent(
 
                     try {
                         // todo: Make this split configurable.
-                        agentLoop.writeAgentLog(File("debug_agent_log.txt"))
+                        var cnt = 0;
                         str.split("\n\n").forEach {
-                            currentChat!!.sendMessage(IMMessageContent().text(it))
-                            delay(350)
+                            if(it.isNotEmpty()) {
+                                currentChat!!.sendMessage(IMMessageContent().text(it))
+                                cnt++;
+                                delay(350)
+                            }
                         }
+                        agentLoop.queueMessage(Message.SimpleTextMessage(
+                            "Sent ${cnt} messages in ${currentChat!!.id}",
+                            "chat"
+                        ))
+                        agentLoop.writeAgentLog(File("debug_agent_log.txt"))
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
                         System.err.println("Agent $id message failed to send: ${e.message}")
+                        agentLoop.send(Message.SimpleTextMessage(
+                            "Failed to send message to user through chat ${currentChat!!.id} in channel ${currentChat!!.channel.id}: ${e.message}",
+                            "chat"
+                        ))
                     }
                 }
                 else -> {}
@@ -294,12 +419,12 @@ class Agent(
                 is IMMessageComponent.Mention -> {
                     if(message.channel.getSelfUser() == it.target) {
                         mentioned = true
-                        content.add("@${it.target.displayName} (${it.target.id}, you)")
+                        content.add("@${it.target.displayName} [${it.target.id}, you]")
                     }else {
-                        content.add("@${it.target.displayName} (${it.target.id})")
+                        content.add("@${it.target.displayName} [${it.target.id}]")
                     }
                 }
-                IMMessageComponent.MentionAll -> content.add("@all")
+                is IMMessageComponent.MentionAll -> content.add("@all")
                 is IMMessageComponent.TextMessage -> {
                     content.add(it.text)
                 }
@@ -316,7 +441,18 @@ class Agent(
             "id" to message.id, // todo: optimization: try to use a mapping of numbers instead of chaotic strings for token's sake
             "chat" to message.chat.id,
         )
-        if(message.replyTo != null) attrs["replyTo"] = message.replyTo
+        if(message.replyTo != null){
+            attrs["replyTo"] = message.replyTo
+            message.chat.fetchMessageContentFromId(message.replyTo)?.let {
+                agentLoop.queueMessage(Message.TextMessage(
+                    it,
+                    "reference",
+                    mutableMapOf(
+                        "id" to message.replyTo
+                    )
+                ))
+            }
+        }
         val msg = Message.TextMessage(
             content.joinToString("\n"),
             "message",
